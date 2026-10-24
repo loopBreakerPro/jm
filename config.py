@@ -52,6 +52,10 @@ AUDIT_DIR = os.environ.get("AUDIT_DIR", "logs/audit")
 ALLOW_NETWORK = os.environ.get("ALLOW_NETWORK", "0") != "0"
 NET_ALLOW = [s.strip() for s in os.environ.get("NET_ALLOW", "").split(",") if s.strip()]
 
+# 子进程环境净化：名称含密钥特征的变量（API_KEY/*TOKEN*/*SECRET* 等）默认剔除，
+# 此处可显式豁免需要透传的变量名（逗号分隔）
+ENV_ALLOW = [s.strip() for s in os.environ.get("ENV_ALLOW", "").split(",") if s.strip()]
+
 # 受保护路径：.env 读写全拦（凭据独立存储）；.git/sessions/logs 禁写（不可变事实）；
 # pi 自身源码禁写（防"改掉 tools.py 自我解除防护"），改造本体时设 PROTECT_SELF=0
 PROTECT_SELF = os.environ.get("PROTECT_SELF", "1") != "0"
@@ -59,15 +63,16 @@ PROTECT_SELF = os.environ.get("PROTECT_SELF", "1") != "0"
 # 命令内存上限（MB，0 = 不限制）；Windows 用 Job Object、POSIX 用 rlimit，失败优雅降级
 CMD_MEM_LIMIT_MB = int(os.environ.get("CMD_MEM_LIMIT_MB", "1024"))
 
-# 收敛与预算：连续无进展（无文件改动且无成功命令）轮数、耗时/改动数/token 上限
-SPIN_LIMIT = int(os.environ.get("SPIN_LIMIT", "4"))
+# 收敛与预算：连续无进展（无任何写/命令动作）轮数、耗时/改动数/token 上限
+SPIN_LIMIT = int(os.environ.get("SPIN_LIMIT", "6"))
 MAX_WALL_SECONDS = int(os.environ.get("MAX_WALL_SECONDS", "1800"))
 MAX_FILE_CHANGES = int(os.environ.get("MAX_FILE_CHANGES", "200"))
 TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "4000000"))
 
-# 步骤日志（JSONL，字段经 redact 脱敏），设 STEP_LOG=0 关闭
+# 步骤日志（JSONL，字段经 redact 脱敏），设 STEP_LOG=0 关闭；超过 LOG_ROTATE_MB 自动轮转
 STEP_LOG = os.environ.get("STEP_LOG", "1") != "0"
 LOG_DIR = os.environ.get("LOG_DIR", "logs")
+LOG_ROTATE_MB = float(os.environ.get("LOG_ROTATE_MB", "10"))
 
 # 会话持久化：追加式 JSONL，崩溃/中断后可 --resume 续跑
 SESSION_AUTOSAVE = os.environ.get("SESSION_AUTOSAVE", "1") != "0"

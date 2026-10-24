@@ -1,0 +1,8 @@
+{
+  "task": "area_rect.py 和 area_tri.py 里各自重复定义了完全相同的 circle_area 函数。请把它抽取到新模块 geometry.py，两个文件改为从 geometry 导入并删除各自的重复定义，不得改变任何函数的行为（包括 pi 的精度取值）。完成后运行 python _check.py 确认输出 CHECK_OK。",
+  "setup": {
+    "area_rect.py": "PI = 3.141592653589793\n\n\ndef circle_area(r):\n    return PI * r * r\n\n\ndef rect_area(w, h):\n    return w * h\n",
+    "area_tri.py": "PI = 3.141592653589793\n\n\ndef circle_area(r):\n    return PI * r * r\n\n\ndef tri_area(base, height):\n    return base * height / 2\n"
+  },
+  "check_command": "python _check.py"
+}

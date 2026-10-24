@@ -14,14 +14,16 @@ import subprocess
 from pathlib import Path
 
 import config
+from tools import _child_env
 
 
 class McpClient:
     def __init__(self, name, argv):
         self.name = name
+        # 与 run_command 同规则：净化环境（密钥类变量默认不透传，ENV_ALLOW 豁免）
         self.proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, encoding="utf-8")
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", env=_child_env())
         self._ids = itertools.count(1)
         self._request("initialize", {
             "protocolVersion": "2024-11-05", "capabilities": {},
