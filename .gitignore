@@ -1,0 +1,23 @@
+# 密钥与本地配置（绝不提交）
+.env
+
+# 运行产物（含完整对话历史与日志，可能带敏感原文）
+sessions/
+logs/
+workspace/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 打包产物
+dist/
+build/
+*.spec
+*.exe
+
+# 测试与临时文件
+._*
+._*/
