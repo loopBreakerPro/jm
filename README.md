@@ -1,24 +1,25 @@
 # pi — 一个写代码的智能体
 
-用几百行 Python 实现的编程智能体，核心是 **LLM + 工具调用 + 循环**：
+用 Python 实现的编程智能体，核心是 **LLM + 工具调用 + 循环**：
 模型调用工具（读/改/搜/执行）→ 结果喂回 → 模型继续决策，直到任务完成。
 
-提供两种模式：
-
-- **单智能体**（`agent.py`）：一个智能体从头干到尾；
-- **多智能体**（`team.py`）：1 个总代理 + 按需创建的子代理（上限 6 个）。
+- **单智能体**（`python agent.py`）：一个智能体从头干到尾；
+- **多智能体**（`python team.py`）：1 个总代理（规划模型）+ 按需创建的子代理；
+- **可评测**（`python eval.py`）：任务集 + 检查脚本，跑通过率（`evals/results.jsonl`）；
+- **有测试**（`python -m pytest`）：36 个脱机用例覆盖全部防护与机制。
 
 ## 快速开始
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env        # Windows: copy .env.example .env，然后填入 API_KEY
-python agent.py             # 单智能体，交互模式
-python team.py              # 多智能体，交互模式
-# 或单次任务：
+copy .env.example .env        # 填入 API_KEY（推荐放系统环境变量）
 python agent.py "写一个 Python 猜数字游戏，写完运行验证它工作正常"
-python team.py "做一个 Flask TODO 应用：后端 API 一个子代理，前端页面一个子代理"
 ```
+
+项目指令：在项目根放 `AGENTS.md`（或 CLAUDE.md），约束会自动注入系统提示词。
+撤销工具改动：`python agent.py --undo [n]`（编辑前自动快照，原始字节级恢复）。
+只读分析：`python agent.py --read-only "分析 X 并给出修改建议"`（无写/执行工具）。
+外部工具：配置 `mcp.json` 接入任意 MCP 服务器（工具名 `mcp__<服务器>__<工具>`）。
 
 ## 工作原理
 
@@ -220,12 +221,35 @@ python team.py "做一个 Flask TODO 应用：后端 API 一个子代理，前�
 - **工具描述升级**：每个工具写明"何时用/何时不用"；控制台参数输出与日志
   一样过 redact()。
 
+## 工程化配套（第四批）
+
+- **AGENTS.md**：项目根的 `AGENTS.md` / `CLAUDE.md` 自动注入系统提示词
+  （上限 8000 字符，与安全规则冲突时以安全规则为准）；
+- **编辑快照与撤销**：每次 write/edit 前保存原始字节（保留 CRLF/BOM），
+  `python agent.py --undo [n]` 按 LIFO 恢复，新建文件的撤销即删除；
+  `snapshots/` 与 sessions/logs 同为受保护路径；
+- **MCP 客户端**（`mcp.py`）：stdio 传输 + initialize/tools/list/tools/call，
+  工具命名 `mcp__<服务器>__<工具>`，结果经 redact 脱敏；单个服务器失败不影响主流程；
+- **评测**（`eval.py`）：任务定义在 `evals/tasks/<id>/task.json`（任务描述 +
+  初始文件 + 检查命令），独立工作区运行，结果追加 `evals/results.jsonl`；
+  初始两题（bugfix / tdd-fib）已真机通过；
+- **模型分级**：`PLANNER_MODEL` 用于总代理（可填 deepseek-reasoner），
+  子代理与单智能体用 `MODEL`；
+- **团队持久化**：总代理与子代理的完整 messages 存 `sessions/team-state.json`，
+  `python team.py --resume` 恢复；dispatch 遇瞬时故障自动重试一次；
+- **只读模式**（`--read-only`）、**成本估算**（`COST_PER_MTOK_*` 配置后
+  run_end 记录 cost_usd）、**缓存感知压缩**（默认新者优先折叠，
+  保住 DeepSeek 上下文缓存前缀）；
+- **测试套件**：`tests/` 下 36 个 pytest 用例，覆盖路径沙箱、受保护路径、
+  测试文件防篡改、语法预校验、CRLF/BOM、mtime、压缩（结构/幂等/自适应/缓存感知）、
+  会话往返/分叉、快照、MCP（本地假服务器）、团队校验/恢复。
+
 ## 仍然开放（需决策或更大改动）
 
 容器沙箱（Docker/WSL 路线）、多文件原子修改+测试失败回滚、流式输出与
-diff 逐块接受/拒绝的交互 UI、模型分级路由、repo map/测试结果缓存、
-用户接受率与回归评测集（数据飞轮）、许可证扫描、flaky 测试识别、
-跨进程文件锁、POSIX 文件权限策略。
+diff 逐块接受/拒绝的交互 UI、repo map/测试结果缓存、
+用户接受率与更多评测集（数据飞轮）、许可证扫描、flaky 测试识别、
+跨进程文件锁、POSIX 路径实测（killpg/rlimit 分支未在真实 POSIX 上跑过）。
 
 ## 更换模型服务商
 

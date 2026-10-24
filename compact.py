@@ -210,12 +210,12 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None):
         else:
             i += 1
 
-    # 最大优先贪心选择：同样的压缩量动最少的组（信息损失最小）；
-    # 总量仍高于低水位时至少折叠一组；已低于低水位（如二次触发）则不折叠（幂等）
+    # 折叠选择：缓存感知时新者优先（保留更长的缓存前缀，命中 DeepSeek 上下文缓存）；
+    # 否则最大优先（同样的压缩量动最少的组，信息损失最小）
+    key = (lambda g: g["start"]) if config.COMPACT_CACHE_AWARE else (lambda g: g["size"])
     selected, projected = set(), size
     must_fold = size > config.COMPACT_LOW
-    for g in sorted((g for g in groups if g["foldable"]),
-                    key=lambda g: g["size"], reverse=True):
+    for g in sorted((g for g in groups if g["foldable"]), key=key, reverse=True):
         if projected <= config.COMPACT_LOW and (selected or not must_fold):
             break
         selected.add(g["start"])

@@ -5,6 +5,8 @@
 sessions/
 logs/
 workspace/
+snapshots/
+evals/runs/
 
 # Python
 __pycache__/

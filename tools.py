@@ -25,6 +25,7 @@ from pathlib import Path
 
 import config
 import journal
+import snapshot
 from redact import redact, scan_secrets
 
 # glob/grep 搜索时跳过的目录
@@ -104,7 +105,8 @@ REFUSAL_MARKERS = (
 _ENV_FILE = re.compile(r"(?<![\w.\-])\.env(?![\w.\-])")     # 不匹配 .env.example / x.env
 _WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
                   re.compile(r"^sessions(/|$)"),
-                  re.compile(r"^logs(/|$)"))
+                  re.compile(r"^logs(/|$)"),
+                  re.compile(r"^snapshots(/|$)"))     # 快照是回滚依据，同样不可改写
 _SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
                  "session.py", "journal.py", "redact.py", "requirements.txt"}
 
@@ -400,14 +402,16 @@ class Toolset:
             if guard:
                 return guard
         self._py_check(p, content)
+        existed = p.exists()
         bom = crlf = False
-        old = ""
-        if p.exists():
-            old, bom, crlf = self._read_text_meta(p)
+        old_bytes = p.read_bytes() if existed else None
+        if existed:
+            _, bom, crlf = self._read_text_meta(p)
+        snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
         self._write_text_meta(p, content, bom, crlf)
         self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1
-        self._log_edit(p, old, content)
+        self._log_edit(p, old_bytes.decode("utf-8", "replace") if old_bytes else "", content)
         note = ""
         hits = scan_secrets(content)
         if hits:
@@ -437,6 +441,7 @@ class Toolset:
             raise ValueError(f"old_string 出现了 {count} 次，请在前后多带几行上下文使其唯一")
         candidate = text.replace(old_string, new_string, 1)
         self._py_check(p, candidate)
+        snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
         self._write_text_meta(p, candidate, bom, crlf)
         self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1

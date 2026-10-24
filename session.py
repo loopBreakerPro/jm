@@ -27,9 +27,10 @@ def append_event(fp: Path, event: dict) -> None:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def write_meta(fp: Path, name: str, forked_from=None) -> None:
+def write_meta(fp: Path, name: str, forked_from=None, model=None) -> None:
     append_event(fp, {"v": VERSION, "type": "meta", "name": name,
-                      "forked_from": str(forked_from) if forked_from else None})
+                      "forked_from": str(forked_from) if forked_from else None,
+                      "model": model})
 
 
 def load_session(path):

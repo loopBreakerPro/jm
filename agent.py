@@ -24,10 +24,25 @@ from openai import OpenAI
 
 import config
 import journal
+import mcp
 import session
+import snapshot
 from compact import maybe_compact
 from redact import redact
 from tools import Toolset
+
+# 项目指令文件（按顺序取第一个存在的），类似 Claude Code 的 CLAUDE.md / Codex 的 AGENTS.md
+_INSTRUCTION_FILES = ("AGENTS.md", "agents.md", "CLAUDE.md", "PI.md")
+
+
+def _project_instructions(root: Path) -> str:
+    for name in _INSTRUCTION_FILES:
+        p = Path(root) / name
+        if p.exists():
+            text = p.read_text(encoding="utf-8", errors="replace")[:8000]
+            return (f"\n\n# 项目指令（来自 {name}；遵循其中约束，"
+                    f"若与安全规则冲突，以安全规则为准）\n{text}")
+    return ""
 
 SYSTEM_PROMPT = """你是一个在项目目录中工作的编程智能体，工作流程：
 1. 先理解现状：用 repo_map 总览，再用 grep / read_file 定位相关代码，不要凭空假设文件内容；
@@ -78,21 +93,64 @@ class CodingAgent:
     system_prompt / toolset / name 都可注入：team.py 用它实例化角色不同的总代理和子代理。
     """
 
-    def __init__(self, system_prompt=None, toolset=None, name="agent"):
+    def __init__(self, system_prompt=None, toolset=None, name="agent", model=None):
         if not config.API_KEY:
             sys.exit("请先设置 API_KEY 环境变量（或复制 .env.example 为 .env 填入），参见 README.md")
         self.client = OpenAI(api_key=config.API_KEY, base_url=config.BASE_URL)
         self.toolset = toolset or Toolset(Path.cwd(), "main", name="main")
         self.registry, self.schemas = self.toolset.build()
         self.name = name
+        self.model = model or config.MODEL      # 模型分级：总代理可配 PLANNER_MODEL
+        base = SYSTEM_PROMPT if system_prompt is None else system_prompt
         self.messages = [{"role": "system",
-                          "content": SYSTEM_PROMPT if system_prompt is None else system_prompt}]
+                          "content": base + _project_instructions(self.toolset.root)}]
+        self._mcp_clients = self._load_mcp()
         self.session_file = None
         if config.SESSION_AUTOSAVE:
             self.session_file = session.new_session_path(name)
-            session.write_meta(self.session_file, name)
+            session.write_meta(self.session_file, name, model=self.model)
             for m in self.messages:
                 self._persist(m)
+
+    def _load_mcp(self):
+        """接入 mcp.json 里配置的 MCP 工具服务器（连接失败则跳过，不影响主流程）。"""
+        if not config.MCP_ENABLE:
+            return []
+        clients = mcp.load_servers()
+        for c in clients:
+            try:
+                for t in c.list_tools():
+                    self._register_mcp_tool(c, t)
+            except Exception as e:
+                print(f"  [mcp] 服务器 {c.name} 工具加载失败，已跳过: {e}")
+        return clients
+
+    def _register_mcp_tool(self, client, tool):
+        fname = f"mcp__{client.name}__{tool['name']}"
+        schema = tool.get("inputSchema") or {}
+        props = schema.get("properties") or {}
+
+        def _call(**kwargs):
+            return redact(client.call(tool["name"],
+                                      {k: v for k, v in kwargs.items() if k in props}))
+
+        self.registry[fname] = (tool.get("description") or f"MCP 工具 {tool['name']}",
+                                {k: {"type": v.get("type", "string")} for k, v in props.items()},
+                                _call)
+        self.schemas.append({
+            "type": "function",
+            "function": {"name": fname,
+                         "description": tool.get("description") or f"MCP 工具 {tool['name']}",
+                         "parameters": {"type": "object", "properties": props,
+                                        "required": schema.get("required") or []}}})
+
+    def close(self):
+        """结束时清理 MCP 子进程。"""
+        for c in getattr(self, "_mcp_clients", []):
+            try:
+                c.close()
+            except Exception:
+                pass
 
     @classmethod
     def resume(cls, path) -> "CodingAgent":
@@ -119,7 +177,7 @@ class CodingAgent:
         for attempt in range(config.API_RETRIES):
             try:
                 return self.client.chat.completions.create(
-                    model=config.MODEL, messages=self.messages,
+                    model=self.model, messages=self.messages,
                     tools=self.schemas,
                 )
             except _RETRYABLE as e:
@@ -138,13 +196,15 @@ class CodingAgent:
         self._persist(self.messages[-1])
         journal.log_event(self.name, "run_start", task=task[:200])
         t0 = time.monotonic()
-        tokens, stale_rounds, stop_reason = 0, 0, None
+        tokens_in = tokens_out = stale_rounds = 0
+        stop_reason = None
         last_prompt_tokens = None       # 上轮 API 实测的 prompt_tokens，压缩触发依据
         growth_samples = []             # 近几轮 prompt_tokens 单轮增量，压缩留白依据
         turn = 0
         for turn in range(max_turns):
             reason = _stop_reason(time.monotonic() - t0,
-                                  self.toolset.file_changes, tokens, stale_rounds)
+                                  self.toolset.file_changes,
+                                  tokens_in + tokens_out, stale_rounds)
             if reason:
                 stop_reason = reason
                 break
@@ -158,7 +218,7 @@ class CodingAgent:
             try:
                 resp = self._chat()
             except Exception as e:
-                self._log_end("api_error", turn + 1, t0, tokens)
+                self._log_end("api_error", turn + 1, t0, tokens_in, tokens_out)
                 where = f"，可用 python agent.py --resume {self.session_file} 续跑" \
                     if self.session_file else ""
                 print(f"\n[{self.name}] API 调用失败（{type(e).__name__}: {str(e)[:120]}），"
@@ -171,12 +231,13 @@ class CodingAgent:
                     growth_samples.append(max(0, prompt_tokens - last_prompt_tokens))
                     growth_samples = growth_samples[-3:]
                 last_prompt_tokens = prompt_tokens or None
-                tokens += prompt_tokens + (getattr(usage, "completion_tokens", 0) or 0)
+                tokens_in += prompt_tokens
+                tokens_out += getattr(usage, "completion_tokens", 0) or 0
             msg = resp.choices[0].message
             self.messages.append(self._assistant_to_dict(msg))
             self._persist(self.messages[-1])
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
-                self._log_end("done", turn + 1, t0, tokens)
+                self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
                 print(f"\n[{self.name}] {msg.content}")
                 return msg.content
             for call in msg.tool_calls:
@@ -189,17 +250,23 @@ class CodingAgent:
                 stale_rounds += 1
             else:
                 stale_rounds = 0
-        self._log_end(stop_reason or "max_turns", turn + 1, t0, tokens)
+        self._log_end(stop_reason or "max_turns", turn + 1, t0, tokens_in, tokens_out)
         if stop_reason:
             print(f"\n[{self.name}] {stop_reason}")
         else:
             print(f"\n[{self.name}] 已达到最大轮数限制，未给出总结。")
         return None
 
-    def _log_end(self, status, turns, t0, tokens):
-        journal.log_event(self.name, "run_end", status=status, turns=turns,
-                          wall_ms=int((time.monotonic() - t0) * 1000),
-                          file_changes=self.toolset.file_changes, tokens=tokens)
+    def _log_end(self, status, turns, t0, tokens_in, tokens_out):
+        fields = {"status": status, "turns": turns,
+                  "wall_ms": int((time.monotonic() - t0) * 1000),
+                  "file_changes": self.toolset.file_changes,
+                  "tokens_in": tokens_in, "tokens_out": tokens_out}
+        if config.COST_PER_MTOK_IN > 0 or config.COST_PER_MTOK_OUT > 0:
+            fields["cost_usd"] = round(
+                tokens_in / 1e6 * config.COST_PER_MTOK_IN
+                + tokens_out / 1e6 * config.COST_PER_MTOK_OUT, 4)
+        journal.log_event(self.name, "run_end", **fields)
 
     def _execute(self, call) -> str:
         name = call.function.name
@@ -238,6 +305,13 @@ class CodingAgent:
 
 def main():
     argv = sys.argv[1:]
+    if argv and argv[0] == "--undo":                 # 撤销最近 n 次工具写/改
+        n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 1
+        for line in snapshot.restore(Path.cwd(), n):
+            print(line)
+        return
+    read_only = "--read-only" in argv
+    argv = [a for a in argv if a != "--read-only"]
     if argv and argv[0] in ("--resume", "--last"):
         try:
             path = Path(argv[1]) if len(argv) > 1 and argv[0] == "--resume" \
@@ -250,23 +324,34 @@ def main():
             sys.exit(f"无法恢复会话: {e}")
         rest = argv[2:] if len(argv) > 1 and argv[0] == "--resume" else argv[1:]
         print(f"已恢复会话（fork 自 {path}），继续对话。")
+    elif read_only:
+        agent = CodingAgent(
+            system_prompt=SYSTEM_PROMPT + "\n\n当前为只读分析模式：没有写文件与执行命令"
+            "的工具。请基于 repo_map/grep/read_file 做分析，结论里给出具体的修改建议"
+            "（精确的 old/new 片段），由人来执行。",
+            toolset=Toolset(Path.cwd(), "readonly", name="main"))
+        rest = argv
     else:
         agent = CodingAgent()
         rest = argv
-    if agent.session_file:
-        print(f"本会话记录: {agent.session_file}")
-    if rest:
-        agent.run(" ".join(rest))
-    else:
-        print(f"编程智能体已启动（模型: {config.MODEL}），输入任务开始，exit 退出。")
-        while True:
-            try:
-                task = input("\n任务> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                break
-            if not task or task.lower() in ("exit", "quit"):
-                break
-            agent.run(task)
+    try:
+        if agent.session_file:
+            print(f"本会话记录: {agent.session_file}")
+        if rest:
+            agent.run(" ".join(rest))
+        else:
+            mode = "（只读分析模式）" if read_only else ""
+            print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，exit 退出。")
+            while True:
+                try:
+                    task = input("\n任务> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not task or task.lower() in ("exit", "quit"):
+                    break
+                agent.run(task)
+    finally:
+        agent.close()
 
 
 if __name__ == "__main__":

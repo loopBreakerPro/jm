@@ -14,6 +14,7 @@ import json
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 
 import config
@@ -55,6 +56,8 @@ class TeamAgent:
         self.workers = {}       # 编号 -> CodingAgent，按需懒创建
         self._busy = set()      # 正在执行任务的子代理编号
         self._lock = threading.Lock()
+        self._coordinator = None
+        self._loaded = {}       # resume 时注入的历史消息（coordinator / worker:N）
 
     # ---------- 子代理管理 ----------
 
@@ -72,10 +75,14 @@ class TeamAgent:
             if worker_id not in self.workers:
                 ws = self.root / "workspace" / f"worker-{worker_id}"
                 ws.mkdir(parents=True, exist_ok=True)
-                self.workers[worker_id] = CodingAgent(
+                agent = CodingAgent(
                     system_prompt=WORKER_PROMPT,
                     toolset=Toolset(ws, "worker", name=f"worker-{worker_id}"),
                     name=f"worker-{worker_id}")
+                key = f"worker:{worker_id}"          # resume：恢复该子代理的记忆
+                if key in self._loaded:
+                    agent.messages = self._loaded.pop(key)
+                self.workers[worker_id] = agent
             return self.workers[worker_id]
 
     # ---------- 总代理可调度的工具 ----------
@@ -88,7 +95,11 @@ class TeamAgent:
                 return f"{worker} 号子代理正在忙，请稍后再指派，或改派其他空闲子代理"
             self._busy.add(worker)
         try:
-            report = self._get_worker(worker).run(task)
+            try:
+                report = self._get_worker(worker).run(task)
+            except Exception:      # 网络/瞬时故障自动重试一次
+                time.sleep(2)
+                report = self._get_worker(worker).run(task)
         finally:
             with self._lock:
                 self._busy.discard(worker)
@@ -157,11 +168,14 @@ class TeamAgent:
 
     # ---------- 入口 ----------
 
-    def run(self, task: str):
+    def _get_coordinator(self):
+        """总代理懒创建并复用（跨任务保持记忆）；用 PLANNER_MODEL 做规划。"""
+        if self._coordinator is not None:
+            return self._coordinator
         coordinator = CodingAgent(
             system_prompt=COORDINATOR_PROMPT,
             toolset=Toolset(self.root, "main", name="总代理"),
-            name="总代理")
+            name="总代理", model=config.PLANNER_MODEL)
         # 总代理不直接写文件：去掉写工具，只保留读/搜/执行，再加上调度与集成
         for n in ("write_file", "edit_file"):
             coordinator.registry.pop(n, None)
@@ -194,16 +208,59 @@ class TeamAgent:
                                    "required": list(props)},
                 },
             })
-        return coordinator.run(task)
+        if "coordinator" in self._loaded:         # resume：恢复总代理的记忆
+            coordinator.messages = self._loaded.pop("coordinator")
+        self._coordinator = coordinator
+        return coordinator
+
+    def run(self, task: str):
+        try:
+            return self._get_coordinator().run(task)
+        finally:
+            self._save_state()
+
+    def _save_state(self):
+        """团队状态持久化：总代理与各子代理的完整 messages（可 --resume 恢复）。"""
+        if not config.SESSION_AUTOSAVE:
+            return
+        state = {"coordinator": self._coordinator.messages if self._coordinator else [],
+                 "workers": {str(w): a.messages for w, a in self.workers.items()}}
+        d = Path(config.SESSION_DIR)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "team-state.json").write_text(
+            json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    @classmethod
+    def resume(cls, path=None) -> "TeamAgent":
+        path = Path(path) if path else Path(config.SESSION_DIR) / "team-state.json"
+        if not path.exists():
+            raise FileNotFoundError(f"团队状态不存在: {path}")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        team = cls()
+        team._loaded = {"coordinator": state.get("coordinator", []),
+                        **{f"worker:{k}": v
+                           for k, v in (state.get("workers") or {}).items()}}
+        team._get_coordinator()       # 触发记忆注入
+        return team
 
 
 def main():
-    team = TeamAgent()
-    if len(sys.argv) > 1:
-        team.run(" ".join(sys.argv[1:]))
+    argv = sys.argv[1:]
+    if argv and argv[0] == "--resume":
+        try:
+            team = TeamAgent.resume(argv[1] if len(argv) > 1 else None)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as e:
+            sys.exit(f"无法恢复团队状态: {e}")
+        rest = argv[2:] if len(argv) > 1 else []
+        print("已恢复团队状态（总代理与已建子代理的记忆），继续下指令。")
     else:
-        print(f"多智能体团队已启动（1 总代理 + 按需创建的子代理，上限 {config.NUM_WORKERS} 个；"
-              f"模型: {config.MODEL}）")
+        team = TeamAgent()
+        rest = argv
+    if rest:
+        team.run(" ".join(rest))
+    else:
+        print(f"多智能体团队已启动（1 总代理[模型: {config.PLANNER_MODEL}] + "
+              f"按需创建的子代理[模型: {config.MODEL}]，上限 {config.NUM_WORKERS} 个）")
         print("输入任务开始，输入 exit 退出。")
         while True:
             try:

@@ -76,5 +76,22 @@ SESSION_DIR = os.environ.get("SESSION_DIR", "sessions")
 # API 调用指数退避重试次数（429/网络抖动/5xx）
 API_RETRIES = int(os.environ.get("API_RETRIES", "5"))
 
+# 模型分级：总代理/规划用 PLANNER_MODEL（可填 deepseek-reasoner），子代理与单智能体用 MODEL
+PLANNER_MODEL = os.environ.get("PLANNER_MODEL") or MODEL
+
+# 编辑快照与撤销（--undo）：关闭则编辑前不再保存原内容
+SNAPSHOT_ENABLE = os.environ.get("SNAPSHOT_ENABLE", "1") != "0"
+
+# MCP：启用并从 MCP_CONFIG（mcp.json）加载外部工具服务器
+MCP_ENABLE = os.environ.get("MCP_ENABLE", "1") != "0"
+MCP_CONFIG = os.environ.get("MCP_CONFIG", "mcp.json")
+
+# 成本估算（每百万 token 的美元单价，0 = 不估算；deepseek-chat 约 0.27/1.10）
+COST_PER_MTOK_IN = float(os.environ.get("COST_PER_MTOK_IN", "0"))
+COST_PER_MTOK_OUT = float(os.environ.get("COST_PER_MTOK_OUT", "0"))
+
+# 压缩选择策略：1 = 新者优先（保留更长的缓存前缀，省钱）；0 = 最大优先（信息损失最小）
+COMPACT_CACHE_AWARE = os.environ.get("COMPACT_CACHE_AWARE", "1") != "0"
+
 # 工具输出截断上限（字符），防止长输出撑爆上下文
 OUTPUT_LIMIT = int(os.environ.get("OUTPUT_LIMIT", "8000"))
