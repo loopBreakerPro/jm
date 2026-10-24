@@ -1,0 +1,653 @@
+"""智能体的工具集：读、写、精确编辑、执行命令、检索、仓库总览。
+
+Toolset（工具集）按角色实例化，所有路径都被限制在该实例的根目录内，
+这是子代理之间"互不干扰"的物理保证：
+  main     主智能体：项目目录全部权限，危险操作需人工确认
+  worker   子代理：只能访问自己的 workspace/worker-N，危险操作直接拦截
+  readonly 只读：仅 read / glob / grep / repo_map
+
+运行时防护：
+  - 命令：独立进程组 + 超时杀整个进程树；网络开关与白名单；危险命令清单
+    （rm -rf、任何 git push、curl|sh、chmod 777、写 /etc、动 ~/.ssh 等）；
+    依赖变更（pip/npm install）main 角色需确认；
+  - 编辑：.py 写入前语法校验（不合法不落盘）；二进制/超大文件拦截；
+    修改已有测试文件需审批（防"改测试凑通过"）；换行符/BOM 保持
+    （避免整文件被标记为改动）；mtime 冲突检测（外部修改后要求重读）；
+    覆盖已存在文件前必须先 read_file；写入内容做密钥扫描告警；
+  - REFUSAL_MARKERS：所有拒绝/审批记录的输出特征，compact.py 据此永不压缩。
+"""
+import difflib
+import fnmatch
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import config
+import journal
+from redact import redact, scan_secrets
+
+# glob/grep 搜索时跳过的目录
+IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__",
+               ".venv", "venv", ".idea", ".vscode", "dist", "build", ".pytest_cache"}
+
+# 需要确认（main）/拦截（worker）的危险命令
+DANGEROUS_CMD = re.compile(
+    r"rm\s+-rf|rd\s+/s|del\s+/[sq]|format\s+[a-z]:"
+    r"|git\s+reset\s+--hard"
+    r"|git\s+push\b"                                   # 任何 push 都需审批，不自动 push
+    r"|git\s+(rebase|cherry-pick|filter-branch|stash\s+drop)\b"   # 不改写历史
+    r"|Remove-Item\s+.*-Recurse"
+    r"|(curl|wget)[^|]*\|\s*(ba)?sh\b"                  # 下载脚本直接执行
+    r"|(iwr|invoke-webrequest)[^|;]*\|\s*iex\b|invoke-expression"
+    r"|chmod\s+(-R\s+)?777"
+    r"|>\s*/etc/|tee\s+/etc/"                          # 写系统配置
+    r"|\.ssh[/\\]|id_rsa|authorized_keys"              # 动 SSH 密钥
+    r"|>\s*\.git[/\\]"                                  # 重定向写 .git 内部
+    r"|(?<![\w.\-])(type|cat|more|less)\s+\.env(?![\w.\-])"   # shell 读凭据文件
+    r"|>\s*\.env(?![\w.\-])",                           # shell 写凭据文件
+    re.IGNORECASE,
+)
+
+# 独立出现的环境变量导出（dump 全部环境变量，可能带出密钥）
+_ENV_DUMP = re.compile(r"(?i)(^|[\s&|;])(set|env|printenv)\s*$")
+
+# 依赖变更（main 角色需确认；worker 在自己目录内装依赖是常规操作）
+_INSTALL_CMD = re.compile(
+    r"(?i)\b(pip3?|python\s+-m\s+pip|npm|yarn|pnpm|poetry|uv)\b[^\n]*\b(install|add)\b")
+
+# 涉及网络的命令（ALLOW_NETWORK=0 时拦截，白名单除外）
+NETWORK_CMD = re.compile(
+    r"(?i)\b(curl|wget|ping|ssh|scp|sftp|ftp|telnet|nslookup|dig"
+    r"|iwr|invoke-webrequest|invoke-restmethod)\b"
+    r"|\bpip\s+(install|download)\b|\bpython\s+-m\s+pip\s+(install|download)\b"
+    r"|\b(uv|poetry)\s+\w*\s*(install|add)\b"
+    r"|\bnpm\s+(install|i|ci)\b|\b(yarn|pnpm)\s+(add|install)\b"
+    r"|\bgit\s+(clone|pull|push|fetch)\b")
+
+# 安装类命令与其默认源：默认源在 NET_ALLOW 白名单内则放行
+_INSTALLERS = ((r"\bpip\b|\bpoetry\b|\buv\b", "pypi.org"),
+               (r"\bnpm\b|\byarn\b|\bpnpm\b", "registry.npmjs.org"))
+
+# 测试文件特征：修改已有测试文件需审批（防"改测试凑通过"）
+_TEST_FILE = re.compile(
+    r"([\\/])(tests?|__tests__)([\\/])"
+    r"|test_[^\\/]+\.py$|[^\\/]+_test\.py$|conftest\.py$"
+    r"|\.(spec|test)\.(ts|tsx|jsx|js|mjs)$",
+    re.IGNORECASE)
+
+# 命令输出里的环境错误特征（区别于代码错误：前者不该让模型乱改源码）
+_ENV_ERR = re.compile(
+    r"ModuleNotFoundError|ImportError|No module named"
+    r"|不是内部或外部命令|not recognized as (an? )?(internal|external)"
+    r"|address already in use|EADDRINUSE|端口.*被占用"
+    r"|Permission denied|拒绝访问|No such file or directory",
+    re.IGNORECASE)
+
+# 审批/拒绝/越权记录的输出特征：命中任意一条的工具结果永不压缩（compact.py 引用）
+REFUSAL_MARKERS = (
+    "用户拒绝了该命令",
+    "已拦截：子代理无权执行危险命令",
+    "已拦截：网络访问被禁用",
+    "已拦截：子代理不得修改已有测试文件",
+    "用户拒绝修改测试文件",
+    "已被外部修改",                # mtime 冲突：安全拒绝，防止覆盖他人改动
+    "受保护路径",                   # .git/sessions/logs/自身源码：不可变事实，禁止改写
+    "凭据文件",                     # .env：读写都拦，防 API Key 进上下文
+    "路径越界",
+)
+
+# 受保护路径（相对工具集根目录）：
+# - .env 读写全拦（凭据独立存储：密钥应放系统环境变量，不放工作区）
+# - .git/、sessions/、logs/ 禁写（不可变事实：版本库内部、会话记录、审计日志）
+# - pi 自身源码禁写（防"自我解除防护"：改掉 tools.py 里的拦截规则）
+_ENV_FILE = re.compile(r"(?<![\w.\-])\.env(?![\w.\-])")     # 不匹配 .env.example / x.env
+_WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
+                  re.compile(r"^sessions(/|$)"),
+                  re.compile(r"^logs(/|$)"))
+_SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
+                 "session.py", "journal.py", "redact.py", "requirements.txt"}
+
+_BOM = b"\xef\xbb\xbf"
+
+
+def _kill_tree(pid: int) -> None:
+    """杀掉整个进程树（shell=True 时 subprocess 只杀外层 shell，孙进程会残留）。"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                           capture_output=True)
+        else:
+            import signal
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _win_kernel32():
+    """kernel32（显式声明 64 位 HANDLE 原型——windll 默认按 32 位 int 截断句柄）。"""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                            wintypes.LPVOID, wintypes.DWORD]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k32
+
+
+def _win_ntdll():
+    import ctypes
+    from ctypes import wintypes
+    ntd = ctypes.WinDLL("ntdll")
+    ntd.NtResumeProcess.restype = ctypes.c_long       # NTSTATUS
+    ntd.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    return ntd
+
+
+def _windows_job_handle(mem_bytes: int):
+    """创建带 PROCESS_MEMORY_LIMIT 的 Job Object；失败返回 None（优雅降级为无限制）。
+    附带 KILL_ON_JOB_CLOSE：宿主退出时残留子进程一并清理，不留孤儿。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                        ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC_LIMIT),
+                        ("IoInfo", IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        job_limit_process_memory = 0x100
+        job_limit_kill_on_close = 0x2000
+        job_object_extended = 9
+
+        k32 = _win_kernel32()
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
+            return None
+        info = EXTENDED_LIMIT()
+        info.BasicLimitInformation.LimitFlags = (
+            job_limit_process_memory | job_limit_kill_on_close)
+        info.ProcessMemoryLimit = mem_bytes
+        if not k32.SetInformationJobObject(
+                h, job_object_extended, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(h)
+            return None
+        return h
+    except Exception:
+        return None
+
+
+class Toolset:
+    def __init__(self, root, role: str = "main", name: str = "agent"):
+        self.root = Path(root).resolve()
+        self.role = role
+        self.name = name
+        self.file_changes = 0        # 成功的写/改文件次数（供预算与打转检测读取）
+        self.successful_cmds = 0     # exit_code=0 的命令次数
+        self._seen = {}              # path -> st_mtime_ns，外部修改检测
+        self._extra_ignores = self._load_gitignore()
+
+    def _load_gitignore(self):
+        """读取根目录 .gitignore（naive：不支持 ! 取反和 **，仅按模式匹配路径段）。"""
+        gi = self.root / ".gitignore"
+        pats = []
+        if gi.exists():
+            for line in gi.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line and not line.startswith(("#", "!")):
+                    pats.append(line.rstrip("/"))
+        return pats
+
+    # ---------- 内部辅助 ----------
+
+    def _safe_path(self, path: str) -> Path:
+        """把路径解析到本工具集的根目录内，拒绝越界访问（含符号链接逃逸）。"""
+        p = Path(path)
+        p = (self.root / p).resolve() if not p.is_absolute() else p.resolve()
+        if p != self.root and self.root not in p.parents:
+            raise PermissionError(
+                f"路径越界（{self.name} 只能访问 {self.root} 内的文件）: {path}")
+        return p
+
+    @staticmethod
+    def _truncate(text: str, limit: int = config.OUTPUT_LIMIT) -> str:
+        if len(text) <= limit:
+            return text
+        half = limit // 2
+        return (text[:half]
+                + f"\n...[输出过长，中间已截断，原文共 {len(text)} 字符]...\n"
+                + text[-half:])
+
+    def _searchable(self, p: Path) -> bool:
+        """glob/grep/repo_map 是否应扫描该路径（忽略目录 + .gitignore）。"""
+        ignored = IGNORE_DIRS | ({"workspace"} if self.role == "main" else set())
+        if set(p.parts) & ignored:
+            return False
+        rel = p.relative_to(self.root).as_posix()
+        for pat in self._extra_ignores:
+            if (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat + "/*")
+                    or any(fnmatch.fnmatch(part, pat) for part in rel.split("/"))):
+                return False
+        return True
+
+    # ---------- 命令防护 ----------
+
+    @staticmethod
+    def _is_dangerous(cmd: str) -> bool:
+        return bool(DANGEROUS_CMD.search(cmd) or _ENV_DUMP.search(cmd))
+
+    def _net_allowed(self, cmd: str) -> bool:
+        for s in config.NET_ALLOW:
+            if s and s in cmd:
+                return True
+        for rx, host in _INSTALLERS:     # 安装类命令：默认源在白名单内则放行
+            if re.search(rx, cmd) and host in config.NET_ALLOW:
+                return True
+        return False
+
+    def _network_guard(self, cmd: str):
+        if config.ALLOW_NETWORK or not NETWORK_CMD.search(cmd):
+            return None
+        if self._net_allowed(cmd):
+            return None
+        return ("已拦截：网络访问被禁用（ALLOW_NETWORK=0）。如确需联网或安装依赖，"
+                "请在 .env 配置 NET_ALLOW 白名单或设 ALLOW_NETWORK=1。")
+
+    def _guard_test_file(self, p: Path):
+        """修改已有测试文件：main 需人工确认，worker 直接拦截（防'改测试凑通过'）。"""
+        if not p.exists() or not _TEST_FILE.search(str(p)):
+            return None
+        if self.role == "worker":
+            return ("已拦截：子代理不得修改已有测试文件（防止'改测试凑通过'）。"
+                    "请新建测试文件，或在报告中说明需要人工处理。")
+        if input(f"⚠ 即将修改已有测试文件 {p.name}，确认？[y/N]\n> ").strip().lower() not in ("y", "yes"):
+            return "用户拒绝修改测试文件，未执行"
+        return None
+
+    def _mtime_conflict(self, p: Path):
+        """读取之后文件被外部改过（用户手改/其他进程）就拒绝写入，避免覆盖。"""
+        if p in self._seen and p.exists() and p.stat().st_mtime_ns != self._seen[p]:
+            return (f"文件 {p.name} 自上次读取后已被外部修改。为避免覆盖他人改动，"
+                    f"请重新 read_file 确认最新内容后再编辑")
+        return None
+
+    def _guard_paths(self, p: Path, writing: bool):
+        """受保护路径：不可变事实（.git/会话/审计日志）与凭据（.env）。
+        这是独立于模型输出的硬性规则，模型说什么都不能越过。"""
+        rel = p.relative_to(self.root).as_posix()
+        if _ENV_FILE.search(rel):
+            return ("凭据文件 .env 禁止通过工具读写（密钥应放系统环境变量，"
+                    "不放工作区），本次操作已拒绝")
+        if writing:
+            if any(rx.search(rel) for rx in _WRITE_BLOCKED):
+                return f"受保护路径，禁止修改: {rel}（版本库内部/会话/审计日志是不可变事实）"
+            if config.PROTECT_SELF and p.name in _SELF_SOURCES:
+                return (f"受保护路径: {p.name} 是智能体自身源码，禁止修改"
+                        f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
+        return None
+
+    # ---------- 文件读写（换行符/BOM 保持） ----------
+
+    @staticmethod
+    def _read_text_meta(p: Path):
+        """返回 (text, bom, crlf)：text 已归一为 \\n，便于精确匹配。"""
+        raw = p.read_bytes()
+        bom = raw.startswith(_BOM)
+        text = raw.decode("utf-8-sig" if bom else "utf-8", errors="replace")
+        return text, bom, "\r\n" in text
+
+    @staticmethod
+    def _write_text_meta(p: Path, text: str, bom: bool, crlf: bool) -> None:
+        """按原有 BOM/换行风格写回；新文件统一 LF、无 BOM。"""
+        if crlf:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        data = text.encode("utf-8")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_BOM + data if bom else data)
+
+    @staticmethod
+    def _py_check(p: Path, text: str) -> None:
+        """写入前语法校验：不合法就不落盘，让模型改对了再写入。"""
+        if p.suffix.lower() != ".py":
+            return
+        try:
+            compile(text, str(p), "exec")
+        except SyntaxError as e:
+            raise ValueError(f"语法校验未通过（未写入）：第 {e.lineno} 行 {e.msg}；请修正后重试")
+
+    def _file_guard(self, p: Path, for_edit: bool):
+        """二进制一律拒；编辑时超大文件拒（读取由 read_file 自行提示分段）。"""
+        if not p.exists():
+            return None
+        with open(p, "rb") as f:
+            if b"\x00" in f.read(8192):
+                return f"二进制文件，不支持文本工具处理: {p.name}"
+        if for_edit and p.stat().st_size > 2_000_000:
+            return (f"文件过大（{p.stat().st_size // 1024}KB），"
+                    f"请用 grep 定位后小范围 edit_file，或分段处理")
+        return None
+
+    def _log_edit(self, path: Path, old: str, new: str) -> None:
+        diff = "\n".join(list(difflib.unified_diff(
+            old.splitlines(), new.splitlines(), lineterm="", n=1))[:40])
+        journal.log_event(self.name, "edit", path=path.name, diff=diff)
+
+    # ---------- 工具实现 ----------
+
+    def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> str:
+        """读取文本文件。offset 为起始行号（从 1 开始），limit 为最多返回的行数。"""
+        p = self._safe_path(path)
+        guard = self._guard_paths(p, writing=False)
+        if guard:
+            return guard
+        guard = self._file_guard(p, for_edit=False)
+        if guard:
+            return guard
+        if p.stat().st_size > 50_000_000:
+            return f"文件过大（{p.stat().st_size // (1024 * 1024)}MB），拒绝读取；请用 grep 定位关键内容"
+        text, bom, _ = self._read_text_meta(p)
+        self._seen[p] = p.stat().st_mtime_ns
+        lines = text.splitlines()
+        selected = lines[offset - 1: offset - 1 + limit]
+        header = f"[{p} 共 {len(lines)} 行，显示第 {offset}~{offset + len(selected) - 1} 行"
+        if p.stat().st_size > 2_000_000:
+            header += "；文件较大，建议 grep 定位后 offset/limit 分段读"
+        header += "]\n"
+        return self._truncate(header + "\n".join(selected))
+
+    def write_file(self, path: str, content: str) -> str:
+        """创建或整体覆盖一个文件（覆盖前必须先 read_file；.py 先过语法校验）。"""
+        p = self._safe_path(path)
+        guard = self._guard_paths(p, writing=True)
+        if guard:
+            return guard
+        guard = self._guard_test_file(p)
+        if guard:
+            return guard
+        if p.exists():
+            conflict = self._mtime_conflict(p)
+            if conflict:
+                return conflict
+            if p not in self._seen:
+                return (f"{p.name} 已存在。覆盖前请先 read_file 确认现状，"
+                        f"或改用 edit_file 做精确修改")
+            guard = self._file_guard(p, for_edit=False)
+            if guard:
+                return guard
+        self._py_check(p, content)
+        bom = crlf = False
+        old = ""
+        if p.exists():
+            old, bom, crlf = self._read_text_meta(p)
+        self._write_text_meta(p, content, bom, crlf)
+        self._seen[p] = p.stat().st_mtime_ns
+        self.file_changes += 1
+        self._log_edit(p, old, content)
+        note = ""
+        hits = scan_secrets(content)
+        if hits:
+            note = f"\n⚠ 写入内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
+        return f"已写入 {p}（{len(content)} 字符）{note}"
+
+    def edit_file(self, path: str, old_string: str, new_string: str) -> str:
+        """精确字符串替换。old_string 必须唯一；.py 结果先过语法校验再落盘。"""
+        p = self._safe_path(path)
+        guard = self._guard_paths(p, writing=True)
+        if guard:
+            return guard
+        guard = self._guard_test_file(p)
+        if guard:
+            return guard
+        guard = self._file_guard(p, for_edit=True)
+        if guard:
+            return guard
+        conflict = self._mtime_conflict(p)
+        if conflict:
+            return conflict
+        text, bom, crlf = self._read_text_meta(p)
+        count = text.count(old_string)
+        if count == 0:
+            raise ValueError("old_string 未在文件中找到，请先 read_file 确认原文（注意缩进和空格）")
+        if count > 1:
+            raise ValueError(f"old_string 出现了 {count} 次，请在前后多带几行上下文使其唯一")
+        candidate = text.replace(old_string, new_string, 1)
+        self._py_check(p, candidate)
+        self._write_text_meta(p, candidate, bom, crlf)
+        self._seen[p] = p.stat().st_mtime_ns
+        self.file_changes += 1
+        self._log_edit(p, text, candidate)
+        note = ""
+        hits = scan_secrets(new_string)
+        if hits:
+            note = f"\n⚠ 新增内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
+        return f"已修改 {p}{note}"
+
+    def run_command(self, cmd: str, timeout: int = 120) -> str:
+        """在根目录执行 shell 命令。独立进程组运行，超时杀整个进程树。"""
+        cmd = cmd.strip()
+        guard = self._network_guard(cmd)
+        if guard:
+            journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+            return guard
+        if _INSTALL_CMD.search(cmd) and self.role == "main":
+            if input(f"⚠ 变更依赖，确认执行？[y/N] {cmd}\n> ").strip().lower() not in ("y", "yes"):
+                journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                return "用户拒绝了该命令，未执行"
+        if self._is_dangerous(cmd):
+            if self.role == "worker":
+                journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                return "已拦截：子代理无权执行危险命令。请用安全的方式完成任务。"
+            answer = input(f"⚠ 危险命令，确认执行？[y/N] {cmd}\n> ").strip().lower()
+            if answer not in ("y", "yes"):
+                journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                return "用户拒绝了该命令，未执行"
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
+                  "encoding": "utf-8", "errors": "replace", "cwd": self.root}
+        mem_bytes = max(0, config.CMD_MEM_LIMIT_MB) * 1024 * 1024
+        job = suspended = None
+        if os.name == "nt":
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP
+            if mem_bytes:
+                job = _windows_job_handle(mem_bytes)
+                if job is not None:
+                    # 挂起启动：先入 Job 再恢复，避免 cmd 抢先把子进程拉出 Job（竞态）
+                    flags |= getattr(subprocess, "CREATE_SUSPENDED", 0x4)
+                    suspended = True
+            kwargs["creationflags"] = flags
+        else:
+            kwargs["start_new_session"] = True
+            if mem_bytes:
+                try:
+                    import resource
+                    kwargs["preexec_fn"] = lambda: resource.setrlimit(
+                        resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+                except Exception:
+                    pass
+        p = subprocess.Popen(cmd, shell=True, **kwargs)
+        if job is not None:
+            try:
+                _win_kernel32().AssignProcessToJobObject(job, p._handle)
+            except Exception:
+                job = None
+            if suspended:
+                try:
+                    _win_ntdll().NtResumeProcess(p._handle)
+                except Exception:
+                    p.kill()             # 恢复失败宁可杀掉，不能留一个永远挂起的进程
+                    job = None
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(p.pid)
+            try:
+                p.kill()
+            except OSError:
+                pass
+            try:
+                out, err = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out, err = "", ""
+            result = self._truncate(
+                f"exit_code={p.returncode}\n命令超时（>{timeout}s），已终止整个进程树\n"
+                f"{(out or '') + (err or '')}".rstrip())
+            journal.log_event(self.name, "cmd", cmd=cmd[:200],
+                              exit_code=p.returncode, result="timeout")
+            return result
+        if p.returncode == 0:
+            self.successful_cmds += 1
+        out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
+        result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
+        outcome = ("ok" if p.returncode == 0
+                   else ("env" if _ENV_ERR.search(out_full) else "code"))
+        journal.log_event(self.name, "cmd", cmd=cmd[:200],
+                          exit_code=p.returncode, result=outcome)
+        if job is not None:
+            try:
+                _win_kernel32().CloseHandle(job)   # 关闭 Job：残留后台子进程一并清理
+            except Exception:
+                pass
+        return result
+
+    def repo_map(self) -> str:
+        """仓库总览：文件树（含大小）+ Python 顶层符号索引。规划检索时先用这个。"""
+        rows, py_files = [], []
+        for p in sorted(self.root.glob("**/*")):
+            if not p.is_file() or not self._searchable(p):
+                continue
+            rel = p.relative_to(self.root).as_posix()
+            size = p.stat().st_size
+            rows.append(f"{rel} ({size // 1024}KB)" if size >= 1024 else f"{rel} ({size}B)")
+            if p.suffix == ".py" and len(py_files) < 60:
+                py_files.append((p, rel))
+            if len(rows) >= 200:
+                rows.append("[文件过多，仅显示前 200 个；请用 glob_files/grep 缩小范围]")
+                break
+        sym_lines = []
+        for p, rel in py_files:
+            if p.stat().st_size > 200_000:
+                continue
+            syms = re.findall(r"^(?:class|def)\s+(\w+)",
+                              p.read_text(encoding="utf-8", errors="ignore"), re.M)
+            if syms:
+                sym_lines.append(f"{rel}: {', '.join(syms[:15])}")
+        return self._truncate("== 文件 ==\n" + "\n".join(rows)
+                              + "\n\n== Python 顶层符号 ==\n" + "\n".join(sym_lines))
+
+    def glob_files(self, pattern: str) -> str:
+        """按通配符查找文件名，如 *.py、src/**/*.ts。"""
+        matches = sorted(p for p in self.root.glob(pattern)
+                         if p.is_file() and self._searchable(p))
+        if not matches:
+            return "没有匹配的文件"
+        rel = "\n".join(str(p.relative_to(self.root)) for p in matches[:200])
+        return self._truncate(rel + (f"\n[共 {len(matches)} 个，仅显示前 200 个]"
+                                     if len(matches) > 200 else ""))
+
+    def grep(self, pattern: str, glob: str = "**/*") -> str:
+        """用正则搜索文件内容，返回 文件:行号:该行内容。"""
+        rx = re.compile(pattern)
+        results = []
+        for p in sorted(self.root.glob(glob)):
+            try:
+                if (not p.is_file() or not self._searchable(p)
+                        or p.stat().st_size > 2_000_000):
+                    continue
+                for n, line in enumerate(
+                        p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    if rx.search(line):
+                        results.append(f"{p.relative_to(self.root)}:{n}: {line.strip()[:200]}")
+                        if len(results) >= 100:
+                            return self._truncate("\n".join(results) + "\n[结果已达 100 条上限]")
+            except OSError:
+                continue
+        return self._truncate("\n".join(results)) if results else "没有匹配"
+
+    # ---------- 注册表 ----------
+
+    def build(self):
+        """返回 (registry, schemas)。registry: 名称 -> (描述, 参数 schema, 绑定方法)。"""
+        all_tools = {
+            "repo_map": (
+                "仓库总览（文件树+大小+Python符号）。何时用：任务开始时先看全局、"
+                "决定读哪些文件；何时不用：已经知道目标文件路径时直接 read_file",
+                {},
+                self.repo_map),
+            "read_file": (
+                "读取文本文件内容，支持 offset/limit 分段读。何时用：编辑前确认原文、"
+                "查看具体实现；何时不用：大文件先 grep/repo_map 定位，别整文件读",
+                {"path": {"type": "string"}, "offset": {"type": "integer"},
+                 "limit": {"type": "integer"}},
+                self.read_file),
+            "write_file": (
+                "创建新文件（.py 先过语法校验；覆盖已存在文件必须先 read_file）。"
+                "何时用：新建文件；何时不用：修改已有代码请用 edit_file",
+                {"path": {"type": "string"}, "content": {"type": "string"}},
+                self.write_file),
+            "edit_file": (
+                "精确字符串替换（old_string 必须唯一，找不到会报错——不要降低匹配精度）。"
+                "何时用：修改已有代码；何时不用：整文件重写或新建",
+                {"path": {"type": "string"}, "old_string": {"type": "string"},
+                 "new_string": {"type": "string"}},
+                self.edit_file),
+            "run_command": (
+                "在根目录执行 shell 命令（跑测试/编译/查看目录）。注意：网络、依赖"
+                "安装和危险命令受策略管控；不要用它代替文件工具读写文件",
+                {"cmd": {"type": "string"}, "timeout": {"type": "integer"}},
+                self.run_command),
+            "glob_files": (
+                "按通配符查找文件名。何时用：知道文件名特征（如 *_test.py）；"
+                "何时不用：按内容找用 grep",
+                {"pattern": {"type": "string"}},
+                self.glob_files),
+            "grep": (
+                "用正则搜索文件内容。何时用：知道代码内容特征、定位报错符号；"
+                "何时不用：按文件名找用 glob_files",
+                {"pattern": {"type": "string"}, "glob": {"type": "string"}},
+                self.grep),
+        }
+        names = (["read_file", "glob_files", "grep", "repo_map"]
+                 if self.role == "readonly" else list(all_tools))
+        registry = {n: all_tools[n] for n in names}
+        schemas = [{
+            "type": "function",
+            "function": {
+                "name": n,
+                "description": registry[n][0],
+                "parameters": {
+                    "type": "object",
+                    "properties": registry[n][1],
+                    "required": [k for k in registry[n][1]
+                                 if k not in _OPTIONAL_PARAMS],
+                },
+            },
+        } for n in registry]
+        return registry, schemas
+
+
+# schema 中有默认值的可选参数（不必出现在 required 里）
+_OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob"}

@@ -1,0 +1,256 @@
+"""上下文主动压缩：防止对话历史累积撑爆上下文。
+
+三层防护各管一段，互不替代：
+  OUTPUT_LIMIT（tools.py）  —— 单条工具输出的峰值；
+  maybe_compact（本模块）   —— 历史累积（高水位触发，压到低水位附近）；
+  MAX_TURNS（config.py）    —— 死循环/任务不收敛。
+
+安全与隐私边界（压缩只是模型视图，不是安全边界）：
+  - 占位符只放结构化安全元信息（工具名/退出码/副作用/脱敏后的路径与报错首行），
+    一律经 redact() 脱敏，不携带 secret/PII 原文；摘要是结构化事实，不是自然语言结论；
+  - 审批/拒绝/越权记录（谁批准了什么、什么被拒绝过）永不压缩，防止模型换说法重试；
+  - 副作用操作保留执行状态（effect=wrote:xxx / exit_code），防止压缩掉证据后重复执行；
+  - 原始消息在压缩前完整归档到 AUDIT_DIR（审计/排障用），事件日志只记元数据不记内容；
+  - 阈值/边界/组识别只基于消息内部结构，不解析输出内容——压缩逻辑不可被输入操控。
+
+压缩单位是"工具组"：一条 assistant(tool_calls) + 其后连续的若干条 tool 消息。
+整组处理，且只改写 tool 消息的 content，assistant 的 tool_calls 原样保留，
+因此 tool_call_id 配对永远完整——可以丢细节，不能丢协议结构。
+"""
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+
+import config
+from redact import redact
+from tools import REFUSAL_MARKERS as _PROTECTED_MARKERS
+
+COMPACT_MARK = "[已压缩]"
+
+_exit_re = re.compile(r"exit_code=(-?\d+)")
+
+
+def estimate_size(messages) -> int:
+    """序列化字符数，作为上下文规模的近似（精确 token 依模型 tokenizer 而异，不值得依赖）。"""
+    return len(json.dumps(messages, ensure_ascii=False))
+
+
+def validate_structure(messages) -> None:
+    """结构校验：每个 tool 消息必须应答此前某个 assistant 未应答的 tool_call_id，
+    且最终不允许有应答缺失。违反则抛 ValueError。测试与调试用。"""
+    pending = []
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant":
+            pending += [c["id"] for c in m.get("tool_calls") or []]
+        elif role == "tool":
+            cid = m.get("tool_call_id")
+            if cid not in pending:
+                raise ValueError(f"孤儿 tool 消息: {cid}")
+            pending.remove(cid)
+    if pending:
+        raise ValueError(f"未被应答的 tool_calls: {pending}")
+
+
+def _group_end(messages, i: int) -> int:
+    """工具组（assistant + 其后连续 tool 消息）的结束索引，开区间。"""
+    ids = {c.get("id") for c in messages[i].get("tool_calls") or []}
+    j = i + 1
+    while (j < len(messages)
+           and messages[j].get("role") == "tool"
+           and messages[j].get("tool_call_id") in ids):
+        j += 1
+    return j
+
+
+def _find_keep_boundary(messages) -> int:
+    """保留边界索引：从尾部收回最近 config.RECENT_TURNS 轮工具交互。
+
+    一"轮"以带 tool_calls 的 assistant 为起点（其后的 tool 消息和纯文本
+    assistant 跟着走）；纯文本 assistant 不计入轮数——它本来也永远不会被修改。
+    中途遇到 user（新任务起点）提前停：当前任务不足 N 轮时整体保留。
+    边界只会落在 user/assistant 消息上，天然不会切进工具组。"""
+    boundary = len(messages)
+    turns = 0
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") == "user":
+            boundary = i
+            break
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            turns += 1
+            boundary = i
+            if turns >= config.RECENT_TURNS:
+                break
+    return boundary
+
+
+def _summarize(call: dict, content: str) -> str:
+    """折叠一条工具结果：只保留结构化安全元信息，字段值一律经 redact() 脱敏。
+
+    副作用状态（effect=wrote/edited:<path>）必须保留——压缩掉"已执行"的证据
+    可能导致模型重复执行有副作用的操作。拒绝/拦截类结果根本不会走到这里
+    （受保护组不压缩，见 _PROTECTED_MARKERS）。"""
+    fn = call.get("function") or {}
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except ValueError:
+        args = {}
+    name = fn.get("name", "?")
+    bits = [f"{COMPACT_MARK} tool={name}"]
+    m = _exit_re.search(content)
+    exit_code = m.group(1) if m else None
+    if exit_code is not None:
+        bits.append(f"exit_code={exit_code}")
+    if name in ("write_file", "edit_file") and isinstance(args.get("path"), str):
+        bits.append(f"effect={'wrote' if name == 'write_file' else 'edited'}:{redact(args['path'])}")
+    else:
+        for key in ("path", "src", "dest", "pattern", "cmd"):
+            v = args.get(key)
+            if isinstance(v, str) and v:
+                bits.append(f"{key}={redact(v[:80])}")
+                break
+    if "工具执行错误" in content or (exit_code is not None and exit_code != "0"):
+        # 跳过输出里开头的 exit_code=N 状态行，取真正的报错首行；脱敏后保留 120 字符
+        first = next((l.strip() for l in content.splitlines()
+                      if l.strip() and not _exit_re.search(l)), "")
+        if first:
+            bits.append(f"首行: {redact(first)[:120]}")
+    return " ".join(bits)
+
+
+def _has_protected(tools) -> bool:
+    """组内是否含审批/拒绝/越权记录——这类记录压缩后模型可能忘记"已被拒绝"而换说法重试。"""
+    return any(any(marker in str(t.get("content", "")) for marker in _PROTECTED_MARKERS)
+               for t in tools)
+
+
+def _write_audit(name, messages, stats, protected_groups) -> None:
+    """压缩前把原始消息完整归档（审计/排障看原始记录，模型只看压缩视图）；
+    事件日志只记元数据，绝不写消息原文。"""
+    if not config.AUDIT_ARCHIVE:
+        return
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    audit_dir = Path(config.AUDIT_DIR)
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"{ts}-{name}-{uuid.uuid4().hex[:6]}-original.json"
+    (audit_dir / fname).write_text(
+        json.dumps(messages, ensure_ascii=False, indent=1), encoding="utf-8")
+    event = {"time": ts, "agent": name,
+             "chars_before": stats["chars_before"], "chars_after": stats["chars_after"],
+             "messages": stats["messages"], "folded_groups": stats["folded_groups"],
+             "protected_groups": protected_groups, "keep_from": stats["keep_from"],
+             "archive": fname}
+    with open(audit_dir / "events.log", "a", encoding="utf-8") as f:
+        f.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def adaptive_headroom(growth):
+    """压缩预留空间：按实测增长自适应，避免固定百分比浪费窗口。
+
+    growth 为近几轮 prompt_tokens 单轮增量的最大值：
+    - 增长平缓（如每轮 +1K）时被保底值接住（覆盖模型输出预算 + 一轮测量滞后），
+      200K 窗口约 92% 才触发——几乎用满；
+    - 突发增长（如读大文件单轮 +50K）时 headroom 随之放大，自动提前触发，
+      永远留出"再跑两轮"的余量；
+    - 无增长数据（仅一轮实测）时退回 COMPACT_AT 百分比自举；
+    - 结果夹在 [floor, 窗口 × MAX_RATIO] 之间，防止病态增长把触发线压得过低。
+    """
+    if growth is None:
+        return config.CONTEXT_TOKENS * (1 - config.COMPACT_AT)
+    return min(max(growth * config.COMPACT_GROWTH_LOOKAHEAD,
+                   config.COMPACT_HEADROOM_FLOOR),
+               config.CONTEXT_TOKENS * config.COMPACT_HEADROOM_MAX_RATIO)
+
+
+def maybe_compact(messages, name="agent", measured_tokens=None, growth=None):
+    """主入口：低于触发线原样返回；超过则折叠保留边界之前的工具组。
+
+    触发条件（"接近满即压缩"，留白自适应）：
+    - measured_tokens（上轮 API 实测 prompt_tokens）优先：超过
+      CONTEXT_TOKENS - adaptive_headroom(growth) 即触发；
+    - 无实测（首轮/后端不返回 usage）退回字符近似 COMPACT_HIGH 预热。
+
+    - 只改写 tool content，消息条数与 tool_call_id 配对不变；
+    - 已带 COMPACT_MARK 的组直接跳过（幂等，不会反复压缩）；
+    - 含审批/拒绝/越权记录的组整组保留，永不压缩；
+    - 折叠对象按"最大优先"贪心选择：同样的压缩量动最少的组，信息损失最小，
+      降到低水位附近即停；
+    - 折叠发生前，原始消息归档到审计目录。
+    返回 (新列表, 统计 dict 或 None)。
+    """
+    trigger = None
+    if measured_tokens is not None:
+        if measured_tokens <= config.CONTEXT_TOKENS - adaptive_headroom(growth):
+            return messages, None
+        trigger = "tokens"
+    elif estimate_size(messages) <= config.COMPACT_HIGH:
+        return messages, None
+    else:
+        trigger = "chars"
+    size = estimate_size(messages)
+    keep_from = _find_keep_boundary(messages)
+    head, kept = messages[:keep_from], messages[keep_from:]
+
+    # 扫描 head 中的工具组：位置、可否折叠、体积
+    groups, i = [], 0
+    while i < len(head):
+        msg = head[i]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            end = _group_end(head, i)
+            tools = head[i + 1:end]
+            already = all(str(t.get("content", "")).startswith(COMPACT_MARK) for t in tools)
+            groups.append({
+                "start": i, "end": end, "tools": tools,
+                "foldable": bool(tools) and not already and not _has_protected(tools),
+                "size": sum(len(str(t.get("content", ""))) for t in tools)})
+            i = end
+        else:
+            i += 1
+
+    # 最大优先贪心选择：同样的压缩量动最少的组（信息损失最小）；
+    # 总量仍高于低水位时至少折叠一组；已低于低水位（如二次触发）则不折叠（幂等）
+    selected, projected = set(), size
+    must_fold = size > config.COMPACT_LOW
+    for g in sorted((g for g in groups if g["foldable"]),
+                    key=lambda g: g["size"], reverse=True):
+        if projected <= config.COMPACT_LOW and (selected or not must_fold):
+            break
+        selected.add(g["start"])
+        projected -= max(0, g["size"] - 150 * len(g["tools"]))
+
+    protected = sum(1 for g in groups if _has_protected(g["tools"]))
+    by_start = {g["start"]: g for g in groups}
+    out, folded, i = [], 0, 0
+    while i < len(head):
+        g = by_start.get(i)
+        if g is None:
+            out.append(head[i])
+            i += 1
+            continue
+        if i in selected:
+            msg = head[i]
+            calls = {c.get("id"): c for c in msg["tool_calls"]}
+            out.append(dict(msg))
+            out.extend({**t, "content": _summarize(
+                calls.get(t.get("tool_call_id"), {}), str(t.get("content", "")))}
+                for t in g["tools"])
+            folded += 1
+        else:
+            out.extend(head[i:g["end"]])
+        i = g["end"]
+    result = out + kept
+    stats = {"chars_before": size, "chars_after": estimate_size(result),
+             "messages": len(messages), "folded_groups": folded,
+             "keep_from": keep_from, "trigger": trigger,
+             "measured_tokens": measured_tokens,
+             "growth": growth}
+    if folded:                  # 只有实际丢弃了细节才归档；幂等空跑不产生审计事件
+        _write_audit(name, messages, stats, protected)
+    print(f"  [{name}] 上下文压缩（触发: {trigger}"
+          f"{'，实测 ' + str(measured_tokens) + ' tokens，headroom ' + str(int(adaptive_headroom(growth))) if measured_tokens else ''}）: "
+          f"字符 {stats['chars_before']}->{stats['chars_after']}, "
+          f"折叠 {folded} 个工具组（最大优先）, 受保护 {protected} 组, 保留边界 idx={keep_from}")
+    return result, stats

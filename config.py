@@ -1,0 +1,80 @@
+"""配置：从环境变量或项目根目录的 .env 文件读取，适配任何 OpenAI 兼容接口。"""
+import os
+from pathlib import Path
+
+
+def _load_dotenv(path: str = ".env") -> None:
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
+# 默认指向智谱 GLM；换服务商只需在 .env 里改这三个变量（见 README.md）
+API_KEY = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+BASE_URL = os.environ.get("BASE_URL", "https://open.bigmodel.cn/api/paas/v4/")
+MODEL = os.environ.get("MODEL", "glm-4.6")
+
+# 单次任务最多允许的模型往返轮数（每轮可含多个工具调用）
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "40"))
+
+# 多智能体模式下子代理的数量上限（按需创建，不会全部实例化）
+NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "6"))
+
+# 上下文压缩（接近满即压缩，留白按实测增长率自适应，不浪费窗口）：
+# 有上轮 API 实测 prompt_tokens 时，headroom = max(近几轮最大单轮增长 ×
+# COMPACT_GROWTH_LOOKAHEAD, COMPACT_HEADROOM_FLOOR)，触发线 = 窗口 - headroom；
+# 无增长数据时退回 COMPACT_AT 百分比自举；无实测（首轮）退回字符近似 COMPACT_HIGH。
+# CONTEXT_TOKENS 填所用模型的真实窗口：glm-4.6 约 20 万，Gemini/Qwen-long 可填 100 万
+CONTEXT_TOKENS = int(os.environ.get("CONTEXT_TOKENS", "200000"))
+COMPACT_AT = float(os.environ.get("COMPACT_AT", "0.6"))   # 自举期的触发比例
+COMPACT_GROWTH_LOOKAHEAD = int(os.environ.get("COMPACT_GROWTH_LOOKAHEAD", "2"))
+COMPACT_HEADROOM_FLOOR = int(os.environ.get("COMPACT_HEADROOM_FLOOR", "16000"))
+COMPACT_HEADROOM_MAX_RATIO = float(os.environ.get("COMPACT_HEADROOM_MAX_RATIO", "0.45"))
+COMPACT_HIGH = int(os.environ.get("COMPACT_HIGH", "24000"))
+COMPACT_LOW = int(os.environ.get("COMPACT_LOW", "12000"))
+RECENT_TURNS = int(os.environ.get("RECENT_TURNS", "6"))
+
+# 压缩审计：原始消息在折叠前完整归档（模型只看压缩视图，审计/排障看原始记录）。
+# 归档含敏感原文，排障后应及时删除；设 AUDIT_ARCHIVE=0 可关闭
+AUDIT_ARCHIVE = os.environ.get("AUDIT_ARCHIVE", "1") != "0"
+AUDIT_DIR = os.environ.get("AUDIT_DIR", "logs/audit")
+
+# 网络：默认禁用（安全优先——跑不可信仓库/任务时的正确默认）。
+# 需要联网或装依赖时设 ALLOW_NETWORK=1，或用 NET_ALLOW 白名单精确放行
+# （命令中出现白名单串、或安装类命令的默认源在白名单内，才放行）
+ALLOW_NETWORK = os.environ.get("ALLOW_NETWORK", "0") != "0"
+NET_ALLOW = [s.strip() for s in os.environ.get("NET_ALLOW", "").split(",") if s.strip()]
+
+# 受保护路径：.env 读写全拦（凭据独立存储）；.git/sessions/logs 禁写（不可变事实）；
+# pi 自身源码禁写（防"改掉 tools.py 自我解除防护"），改造本体时设 PROTECT_SELF=0
+PROTECT_SELF = os.environ.get("PROTECT_SELF", "1") != "0"
+
+# 命令内存上限（MB，0 = 不限制）；Windows 用 Job Object、POSIX 用 rlimit，失败优雅降级
+CMD_MEM_LIMIT_MB = int(os.environ.get("CMD_MEM_LIMIT_MB", "1024"))
+
+# 收敛与预算：连续无进展（无文件改动且无成功命令）轮数、耗时/改动数/token 上限
+SPIN_LIMIT = int(os.environ.get("SPIN_LIMIT", "4"))
+MAX_WALL_SECONDS = int(os.environ.get("MAX_WALL_SECONDS", "1800"))
+MAX_FILE_CHANGES = int(os.environ.get("MAX_FILE_CHANGES", "200"))
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "4000000"))
+
+# 步骤日志（JSONL，字段经 redact 脱敏），设 STEP_LOG=0 关闭
+STEP_LOG = os.environ.get("STEP_LOG", "1") != "0"
+LOG_DIR = os.environ.get("LOG_DIR", "logs")
+
+# 会话持久化：追加式 JSONL，崩溃/中断后可 --resume 续跑
+SESSION_AUTOSAVE = os.environ.get("SESSION_AUTOSAVE", "1") != "0"
+SESSION_DIR = os.environ.get("SESSION_DIR", "sessions")
+
+# API 调用指数退避重试次数（429/网络抖动/5xx）
+API_RETRIES = int(os.environ.get("API_RETRIES", "5"))
+
+# 工具输出截断上限（字符），防止长输出撑爆上下文
+OUTPUT_LIMIT = int(os.environ.get("OUTPUT_LIMIT", "8000"))
