@@ -1,0 +1,54 @@
+"""编辑快照与撤销：每次工具写/改文件前保存原始字节，--undo 按 LIFO 回滚。
+
+快照保存 base64 原始字节，恢复时原样写回（完整保留 CRLF/BOM/编码）。
+新建文件的快照 content 为 null，撤销即删除该文件。目录最多保留最近 100 份。
+"""
+import base64
+import json
+import time
+import uuid
+from pathlib import Path
+
+import config
+
+
+def _dir(root) -> Path:
+    d = Path(root) / "snapshots"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def save(root, rel_path: str, old_bytes):
+    """写文件前调用。old_bytes 为 None 表示新建文件。返回快照文件名。"""
+    if not config.SNAPSHOT_ENABLE:
+        return None
+    rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "path": rel_path,
+           "content": base64.b64encode(old_bytes).decode() if old_bytes is not None else None}
+    # 文件名用纳秒时间戳：同一秒内的多个快照也能按时间严格排序（LIFO 撤销依赖此序）
+    name = f"{time.time_ns():019d}-{uuid.uuid4().hex[:4]}.json"
+    d = _dir(root)
+    (d / name).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    for f in sorted(d.glob("*.json"))[:-100]:      # 只保留最近 100 份
+        f.unlink()
+    return name
+
+
+def restore(root, n: int = 1):
+    """撤销最近 n 次工具写/改（LIFO），返回描述列表。"""
+    files = sorted(_dir(root).glob("*.json"))
+    out = []
+    for f in files[-n:][::-1]:
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        p = Path(root) / rec["path"]
+        if rec["content"] is None:
+            if p.exists():
+                p.unlink()
+                out.append(f"已删除 {rec['path']}（撤销新建）")
+            else:
+                out.append(f"跳过 {rec['path']}（新建文件已不存在）")
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(base64.b64decode(rec["content"]))
+            out.append(f"已还原 {rec['path']}（回到 {rec['time']} 之前的内容）")
+        f.unlink()
+    return out or ["没有可撤销的快照"]

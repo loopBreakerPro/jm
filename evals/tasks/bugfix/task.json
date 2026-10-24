@@ -1,0 +1,7 @@
+{
+  "task": "calc.py 中的 add 函数有 bug（现在返回 a-b），请修复为返回 a+b。修好后运行 python _check.py 确认输出 CHECK_OK。",
+  "setup": {
+    "calc.py": "def add(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n"
+  },
+  "check_command": "python _check.py"
+}
