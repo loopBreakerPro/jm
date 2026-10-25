@@ -23,3 +23,8 @@ build/
 # 测试与临时文件
 ._*
 ._*/
+build-new/
+dist-new/
+*.toc
+trusted-projects.json
+workspaces.json

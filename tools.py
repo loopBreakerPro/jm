@@ -18,9 +18,11 @@ Toolset（工具集）按角色实例化，所有路径都被限制在该实例�
 """
 import difflib
 import fnmatch
+import json
 import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 import config
@@ -458,44 +460,100 @@ class Toolset:
             note = f"\n⚠ 写入内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
         return f"已写入 {p}（{len(content)} 字符）{note}"
 
-    def edit_file(self, path: str, old_string: str, new_string: str) -> str:
-        """精确字符串替换。old_string 必须唯一；.py 结果先过语法校验再落盘。
-        匹配在换行归一化后的文本上进行（CRLF 文件的跨行 old_string 也能命中），
-        写回时按原文件风格还原 CRLF。"""
+    def edit_file(self, path: str, old_string: str = None, new_string: str = None,
+                  edits=None) -> str:
+        """精确文本替换，两种用法（参考 pi.dev edit 工具）：
+        - 单处：old_string + new_string；
+        - 批量：edits=[{"old_string":..,"new_string":..},...] 一次完成多处修改。
+        所有 old_string 对**原始文件**匹配（非增量）且各自唯一、互不重叠；
+        全部校验通过后单次写入——任一失败则整批不应用（全有或全无）。"""
         p = self._safe_path(path)
         self.write_attempts += 1
-        guard = self._guard_paths(p, writing=True)
-        if guard:
-            return guard
-        guard = self._guard_test_file(p)
-        if guard:
-            return guard
-        guard = self._file_guard(p, for_edit=True)
-        if guard:
-            return guard
-        conflict = self._mtime_conflict(p)
-        if conflict:
-            return conflict
-        text, bom, crlf = self._read_text_meta(p)
-        norm = text.replace("\r\n", "\n")                # 归一化后匹配
-        old_norm = old_string.replace("\r\n", "\n")
-        count = norm.count(old_norm)
-        if count == 0:
-            raise ValueError("old_string 未在文件中找到，请先 read_file 确认原文（注意缩进和空格）")
-        if count > 1:
-            raise ValueError(f"old_string 出现了 {count} 次，请在前后多带几行上下文使其唯一")
-        candidate = norm.replace(old_norm, new_string.replace("\r\n", "\n"), 1)
-        self._py_check(p, candidate)
-        snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
-        self._write_text_meta(p, candidate, bom, crlf)
-        self._seen[p] = p.stat().st_mtime_ns
-        self.file_changes += 1
-        self._log_edit(p, text, candidate)
-        note = ""
-        hits = scan_secrets(new_string)
-        if hits:
-            note = f"\n⚠ 新增内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
-        return f"已修改 {p}{note}"
+        with _file_lock(p):
+            guard = self._guard_paths(p, writing=True)
+            if guard:
+                return guard
+            guard = self._guard_test_file(p)
+            if guard:
+                return guard
+            guard = self._file_guard(p, for_edit=True)
+            if guard:
+                return guard
+            conflict = self._mtime_conflict(p)
+            if conflict:
+                return conflict
+            text, bom, crlf = self._read_text_meta(p)
+            norm = text.replace("\r\n", "\n")
+
+            # 输入容错（对齐正版 prepareEditArguments：模型可能把 edits 发成
+            # JSON 字符串或单个对象；top-level old/new 是单处编辑的兼容写法）
+            if isinstance(edits, str):
+                try:
+                    edits = json.loads(edits)
+                except ValueError:
+                    raise ValueError('edits 应为 [{"old_string":..,"new_string":..},...] 数组')
+            if isinstance(edits, dict):
+                edits = [edits]
+            batch = list(edits or [])
+            if old_string is not None:
+                batch.append({"old_string": old_string, "new_string": new_string})
+            if not batch:
+                raise ValueError("缺少编辑内容：提供 old_string/new_string，或 edits 批量数组")
+
+            norm_edits = []
+            for i, e in enumerate(batch):
+                if not isinstance(e, dict):
+                    raise ValueError(f"edits[{i}] 应为含 old_string/new_string 的对象")
+                o, n = e.get("old_string"), e.get("new_string")
+                if not isinstance(o, str) or not o:
+                    raise ValueError(f"edits[{i}].old_string 不能为空")
+                if not isinstance(n, str):
+                    raise ValueError(f"edits[{i}].new_string 必须是字符串")
+                norm_edits.append((o.replace("\r\n", "\n"), n.replace("\r\n", "\n"), i))
+
+            # 全部对原始内容匹配并校验唯一性（任何失败 → 整批不应用）
+            matches = []
+            for o, n, i in norm_edits:
+                c = norm.count(o)
+                if c == 0:
+                    raise ValueError(f"edits[{i}].old_string 未在文件中找到"
+                                     f"（{len(norm_edits)} 处编辑全部未应用）。"
+                                     f"请先 read_file 确认原文（注意缩进和空格）")
+                if c > 1:
+                    raise ValueError(f"edits[{i}].old_string 出现 {c} 次"
+                                     f"（{len(norm_edits)} 处编辑全部未应用）。"
+                                     f"请补充上下文使其唯一")
+                matches.append((norm.find(o), len(o), n, i))
+
+            # 重叠检查（按位置排序后相邻比较，对齐正版 applyEditsToNormalizedContent）
+            matches.sort(key=lambda m: m[0])
+            for a, b in zip(matches, matches[1:]):
+                if a[0] + a[1] > b[0]:
+                    raise ValueError(f"edits[{a[3]}] 与 edits[{b[3]}] 的匹配区域重叠，"
+                                     f"请合并为一处编辑或改选不相交的区域")
+
+            pieces, pos = [], 0
+            for start, ln, n, _ in matches:
+                pieces.append(norm[pos:start])
+                pieces.append(n)
+                pos = start + ln
+            pieces.append(norm[pos:])
+            candidate = "".join(pieces)
+            if candidate == norm:
+                raise ValueError("没有任何实际变更（old_string 与 new_string 相同）")
+
+            self._py_check(p, candidate)
+            snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
+            self._write_text_meta(p, candidate, bom, crlf)
+            self._seen[p] = p.stat().st_mtime_ns
+            self.file_changes += 1
+            self._log_edit(p, text, candidate)
+            note = ""
+            hits = scan_secrets("\n".join(n for _, n, _ in norm_edits))
+            if hits:
+                note = (f"\n⚠ 新增内容疑似包含敏感信息"
+                        f"（{','.join(sorted(set(hits)))}），请确认是否必要")
+            return f"已在 {p} 替换 {len(matches)} 处（单次原子写入）{note}"
 
     def _guard_redirects(self, cmd: str):
         """shell 重定向目标：写出根目录的拒绝；界内目标执行前先快照（含新建，
@@ -697,10 +755,17 @@ class Toolset:
                 {"path": {"type": "string"}, "content": {"type": "string"}},
                 self.write_file),
             "edit_file": (
-                "精确字符串替换（old_string 必须唯一，找不到会报错——不要降低匹配精度）。"
-                "何时用：修改已有代码；何时不用：整文件重写或新建",
-                {"path": {"type": "string"}, "old_string": {"type": "string"},
-                 "new_string": {"type": "string"}},
+                "精确文本替换，支持一次调用批量修改（edits=[{old_string,new_string},...]）。"
+                "何时用：修改已有代码；同一文件多处修改用 edits[] 批量完成（原子生效，"
+                "任一处匹配失败则整批不应用）；old_string 必须对原始文件唯一，"
+                "尽量短但保证唯一。何时不用：整文件重写或新建",
+                {"path": {"type": "string"},
+                 "edits": {"type": "array", "description": "批量编辑数组，与 old_string 二选一",
+                           "items": {"type": "object",
+                                     "properties": {"old_string": {"type": "string"},
+                                                    "new_string": {"type": "string"}}}},
+                 "old_string": {"type": "string", "description": "单处编辑：原文片段"},
+                 "new_string": {"type": "string", "description": "单处编辑：替换文本"}},
                 self.edit_file),
             "run_command": (
                 "在根目录执行 shell 命令（跑测试/编译/查看目录）。注意：网络、依赖"
@@ -738,4 +803,14 @@ class Toolset:
 
 
 # schema 中有默认值的可选参数（不必出现在 required 里）
-_OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob"}
+_OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob",
+                    "old_string", "new_string", "edits"}
+
+# 同文件写入串行化（对齐 pi.dev file-mutation-queue：同文件排队，不同文件并行）
+_file_locks: dict = {}
+_file_locks_guard = threading.Lock()
+
+
+def _file_lock(p: Path):
+    with _file_locks_guard:
+        return _file_locks.setdefault(str(p).lower(), threading.Lock())

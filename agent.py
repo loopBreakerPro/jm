@@ -30,6 +30,7 @@ import journal
 import mcp
 import session
 import snapshot
+import trust as project_trust
 from compact import maybe_compact
 from redact import redact, strip_surrogates
 from tools import Toolset
@@ -67,6 +68,8 @@ SYSTEM_PROMPT = """你是一个在项目目录中工作的编程智能体，工�
 工程纪律：
 - 最小 diff：只改与任务相关的代码，不顺手重构无关内容；先读周围代码，
   模仿局部风格（引号、命名、错误处理模式），保持一致；
+- 同一文件多处修改时，用一次 edit_file 的 edits[] 批量完成（原子生效），
+  不要拆成多次调用；
 - 写代码前确认实际依赖与版本（读 requirements/pyproject/package.json/lock 文件），
   不凭记忆猜 API；不熟悉的框架先读它的源码或类型定义；
 - 区分环境错误（依赖缺失、端口占用、权限问题）和代码错误：环境错误说明情况并
@@ -121,8 +124,18 @@ class CodingAgent:
         self.name = name
         self.model = model or config.MODEL      # 模型分级：总代理可配 PLANNER_MODEL
         self._system_base = SYSTEM_PROMPT if system_prompt is None else system_prompt
+        # 项目信任门（仅默认提示词的主代理走此逻辑；子代理/自定义提示词不含项目指令）
+        self.trust_status = "trusted"
+        project_note = ""
+        if system_prompt is None and config.TRUST_ENABLE:
+            self.trust_status = project_trust.decide(self.toolset.root)
+            if self.trust_status != "trusted":
+                project_note = ("\n\n⚠ 该项目未标记为受信任，AGENTS.md 等项目指令未加载。"
+                                "CLI 在交互终端重跑可确认信任；桌面版切换项目时会询问。")
+        inject = (_project_instructions(self.toolset.root)
+                  if self.trust_status == "trusted" else "")
         self.messages = [{"role": "system",
-                          "content": self._system_base + _project_instructions(self.toolset.root)}]
+                          "content": self._system_base + project_note + inject}]
         self._mcp_clients = self._load_mcp()
         self.session_file = None
         self._run_id = None         # 每次 run() 生成，贯穿该任务全部日志事件（Trace ID）
@@ -213,7 +226,9 @@ class CodingAgent:
     def _refresh_system_prompt(self):
         """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
         会话中途的修改也能生效（字符串不变则不动，不影响上下文缓存）。"""
-        new = self._system_base + _project_instructions(self.toolset.root)
+        inject = (_project_instructions(self.toolset.root)
+                  if self.trust_status == "trusted" else "")
+        new = self._system_base + inject
         if self.messages and self.messages[0].get("role") == "system" \
                 and self.messages[0]["content"] != new:
             self.messages[0]["content"] = new

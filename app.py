@@ -207,8 +207,18 @@ class Api:
         if Path(path).is_dir():
             self.workdir = Path(path)
             self.new_session()               # 切项目即断开当前引擎，防串目录
-            return {"ok": True}
-        return {"ok": False}
+            st = "trusted"
+            if config.TRUST_ENABLE:
+                import trust as project_trust
+                st = project_trust.status(path)
+            return {"ok": True, "trust": st}
+        return {"ok": False, "trust": ""}
+
+    def trust_project(self, path, trusted):
+        """GUI 的信任决策持久化（引擎侧读取同一份 store）。"""
+        import trust as project_trust
+        project_trust.set_trust(path, bool(trusted))
+        return {"ok": True}
 
     def remove_project(self, path):
         self._save_registry([p for p in self._load_registry() if p != path])
@@ -465,9 +475,20 @@ async function pick(){
 }
 async function selectProject(p){
   selected = p.path; expanded.add(p.path);
-  await pywebview.api.select_project(p.path);
+  const r = await pywebview.api.select_project(p.path);
   document.getElementById('folder').textContent = p.path;
   log.innerHTML='';
+  if(r.ok && r.trust === 'unknown'){
+    if(confirm('首次在此项目使用 pi。\n\n信任「' + p.name + '」吗？\n其 AGENTS.md 等指令文件将注入系统提示词（可能影响智能体行为）。')){
+      await pywebview.api.trust_project(p.path, true);
+      add(['[已信任项目] ' + p.name + ' —— 项目指令将注入。']);
+    } else {
+      await pywebview.api.trust_project(p.path, false);
+      add(['[未信任] ' + p.name + ' —— AGENTS.md 不会注入（可随时重新选择项目修改）。']);
+    }
+  } else if(r.ok && r.trust === 'untrusted'){
+    add(['[未信任项目] ' + p.name + ' —— AGENTS.md 未注入。']);
+  }
   add(['[已切换到项目] ' + p.name]);
   refreshProjects();
 }

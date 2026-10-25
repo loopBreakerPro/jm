@@ -76,7 +76,7 @@ def test_syntax_precheck(ws, tmp_path):
 def test_crlf_bom_preserved(ws, tmp_path):
     (tmp_path / "s.txt").write_bytes(b"\xef\xbb\xbf" + "a=1\r\nb=2\r\n".encode())
     ws.read_file("s.txt")
-    assert "已修改" in ws.edit_file("s.txt", "a=1", "a=9")
+    assert "替换 1 处" in ws.edit_file("s.txt", "a=1", "a=9")
     assert (tmp_path / "s.txt").read_bytes() == b"\xef\xbb\xbf" + "a=9\r\nb=2\r\n".encode()
     ws.write_file("new.txt", "x\n")
     assert (tmp_path / "new.txt").read_bytes() == b"x\n"  # 新文件 LF 无 BOM

@@ -9,8 +9,10 @@ def test_project_instructions(tmp_path):
     assert _project_instructions(tmp_path / "nope") == ""
 
 
-def test_agents_md_injected_into_system_prompt(tmp_path, monkeypatch):
+def test_agents_md_injected_into_system_prompt(tmp_path, monkeypatch, config_module):
     monkeypatch.chdir(tmp_path)
+    import trust
+    trust.set_trust(tmp_path, True)                # 显式信任后指令才注入（R17 信任门）
     (tmp_path / "AGENTS.md").write_text("统一使用 pytest。", encoding="utf-8")
     a = CodingAgent(toolset=Toolset(tmp_path, "main", name="m"))
     a.close()

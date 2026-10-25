@@ -6,6 +6,8 @@ os.environ.setdefault("API_KEY", "test-key")
 os.environ["SESSION_AUTOSAVE"] = "0"          # 测试不落会话文件
 os.environ.setdefault("MCP_ENABLE", "0")      # 默认不连 MCP，单独的用例再开
 os.environ.setdefault("LOG_DIR", os.path.join(tempfile.gettempdir(), "pi-test-logs"))
+os.environ.setdefault("TRUST_ENABLE", "1")
+os.environ.setdefault("PI_DIR", os.path.join(tempfile.gettempdir(), "pi-test-pidir"))
 
 
 import pytest

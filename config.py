@@ -6,6 +6,12 @@ from pathlib import Path
 # 版本号：桌面版"检查更新"以此与 GitHub Releases 最新 tag 对比
 VERSION = "0.1.0"
 
+# pi 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）；定义见下方 dotenv 段
+
+# 项目信任门：首次在新项目文件夹使用时确认是否信任（其 AGENTS.md 才会注入）。
+# 设 0 可整体关闭（全部视为已信任，不推荐）
+TRUST_ENABLE = os.environ.get("TRUST_ENABLE", "1") != "0"
+
 
 def force_utf8_stdio():
     """入口统一强制标准流 UTF-8。必须三个流都设：
@@ -36,6 +42,7 @@ def _load_dotenv(path) -> None:
 # 打包成 exe 后随 exe 所在目录走）；当前目录的 .env 只补充覆盖剩余未设置的项
 _HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent
+PI_DIR = _HERE               # 信任决策/凭据等随安装目录（供 trust.py 等使用）
 _load_dotenv(_HERE / ".env")
 _load_dotenv(".env")
 

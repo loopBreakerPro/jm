@@ -262,7 +262,10 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 ## 工程化配套（第四批）
 
 - **AGENTS.md**：项目根的 `AGENTS.md` / `CLAUDE.md` 自动注入系统提示词
-  （上限 8000 字符，与安全规则冲突时以安全规则为准）；
+  （上限 8000 字符，与安全规则冲突时以安全规则为准）；**项目信任门**——
+  首次在新项目文件夹使用时确认信任（决策按目录持久化、父目录回退），
+  未信任项目的指令文件不注入（防恶意仓库借 AGENTS.md 注入指令）；
+- **原子批量编辑**：edit_file 支持 edits[] 一次调用完成同文件多处修改——全部对原始文件匹配且各自唯一、互不重叠，校验全过才单次写入（任一失败整批不应用），对齐 pi.dev 的 edit 工具设计；
 - **编辑快照与撤销**：每次 write/edit 前保存原始字节（保留 CRLF/BOM），
   `python agent.py --undo [n]` 按 LIFO 恢复，新建文件的撤销即删除；
   `snapshots/` 与 sessions/logs 同为受保护路径；

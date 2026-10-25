@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault("TRUST_ENABLE", "0")   # 评测工作区是合成的，跳过信任门
 """评测运行器：任务定义在 evals/tasks/<id>/task.json，独立工作区运行，检查脚本判定。
 
 task.json 字段：

@@ -53,7 +53,7 @@ def test_edit_multiline_old_string_matches_crlf(tmp_path):
     raw = (tmp_path / "calc.py").read_bytes()
     assert b"\r\n" in raw                                 # 前置确认：确实是 CRLF
     ws = Toolset(tmp_path, "worker", name="w")
-    assert "已修改" in ws.edit_file(                       # 修复前：必然 未在文件中找到
+    assert "替换 1 处" in ws.edit_file(                       # 修复前：必然 未在文件中找到
         "calc.py", "def add(a, b):\n    return a - b", "def add(a, b):\n    return a + b")
     import importlib.util
     spec = importlib.util.spec_from_file_location("calc", tmp_path / "calc.py")

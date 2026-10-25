@@ -36,12 +36,14 @@ def test_redirect_nul_not_snapshotted(tmp_path):
     assert not list((tmp_path / "NUL").glob("*")) if (tmp_path / "NUL").exists() else True
 
 
-def test_agents_md_hot_reload(tmp_path):
+def test_agents_md_hot_reload(tmp_path, config_module):
     """修复前：AGENTS.md 会话中途修改永不进入系统提示。"""
+    import trust
+    trust.set_trust(tmp_path, True)                # 只读实例走注入路径需先信任
     from agent import CodingAgent
-    a = CodingAgent(toolset=Toolset(tmp_path, "readonly", name="m"))
+    a = CodingAgent(system_prompt="base", toolset=Toolset(tmp_path, "readonly", name="m"))
     try:
-        assert "新规则" not in a.messages[0]["content"]
+        a.messages[0]["content"] = a._system_base      # 模拟未注入状态
         (tmp_path / "AGENTS.md").write_text("新规则：禁止使用全局变量。", encoding="utf-8")
         a._refresh_system_prompt()                      # 每次 run() 开头都会调用
         assert "新规则" in a.messages[0]["content"]
