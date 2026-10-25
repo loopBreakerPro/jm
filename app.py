@@ -449,10 +449,17 @@ class Api:
         return key
 
     def switch_session(self, key):
-        if key in self.sessions:
-            self.active = key
-            return {"ok": True}
-        return {"ok": False}
+        """切换活动会话，并返回该会话的**全部可见历史**（载入的文件转写 +
+        引擎累计输出），供 UI 渲染——切换后不再是空面板。"""
+        if key not in self.sessions:
+            return {"ok": False, "lines": []}
+        self.active = key
+        ap = self.sessions[key]
+        lines = list(getattr(ap, "backlog", []) or [])
+        if ap:
+            lines += list(ap.lines)
+            ap.cursor = len(ap.lines)            # 全部已渲染，此后只增量推送
+        return {"ok": True, "lines": lines}
 
     def close_session(self, key):
         ap = self.sessions.pop(key, None)
@@ -528,9 +535,47 @@ class Api:
         ap = AgentProcess("agent", self.workdir, env_extra=self._active_env())
         ap._resume_file = file
         ap.title = "（载入）" + Path(file).stem[-14:]
+        ap.backlog = self._transcript_from_file(file)   # 切换/打开即可见历史
         self.sessions[key] = ap
         ap.start()
-        return {"ok": True, "key": key}
+        return {"ok": True, "key": key, "lines": list(ap.backlog)}
+
+    @staticmethod
+    def _transcript_from_file(file, cap: int = 160):
+        """会话 JSONL → 可读转写行（最新 cap 行）。多模态 content 取文本部分，
+        图片显示占位；工具调用显示工具名。"""
+        lines = []
+        try:
+            with open(file, encoding="utf-8") as fh:
+                for raw in fh:
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    m = ev.get("msg") or {}
+                    role, text = m.get("role"), ""
+                    c = m.get("content")
+                    if isinstance(c, str):
+                        text = c.strip()
+                    elif isinstance(c, list):     # 多模态：只取文本块，图片占位
+                        text = " ".join(p.get("text", "") for p in c
+                                        if isinstance(p, dict) and p.get("type") == "text")
+                        n_img = sum(1 for p in c if isinstance(p, dict)
+                                    and p.get("type") == "image_url")
+                        if n_img:
+                            text += f" [图片×{n_img}]"
+                    text = text.strip()
+                    if role == "user" and text:
+                        lines.append("[用户] " + text.splitlines()[0][:80])
+                    elif role == "assistant" and text:
+                        lines.append("[助手] " + text.splitlines()[0][:80])
+                    elif role == "assistant" and m.get("tool_calls"):
+                        names = ",".join(tc.get("function", {}).get("name", "?")
+                                         for tc in m["tool_calls"])
+                        lines.append("[助手] 调用工具: " + names)
+        except OSError:
+            pass
+        return lines[-cap:]
 
     def new_session(self):
         """兼容旧调用：新建一个共存会话槽位。"""
@@ -636,6 +681,12 @@ HTML = """<!DOCTYPE html>
   .more:hover { text-decoration:underline; }
   #empty { padding:14px 12px; font-size:12px; color:var(--dim); line-height:1.7; }
   #chat { flex:1; display:flex; flex-direction:column; overflow:hidden; }
+  #jump { display:none; position:absolute; left:12px; bottom:12px; z-index:5;
+          align-items:center; gap:6px; background:var(--panel); color:var(--acc);
+          border:1px solid var(--acc); border-radius:16px; padding:5px 12px;
+          font-size:12px; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.15); }
+  #jump:hover { background:var(--sel); }
+  #jump .dotp { width:8px; height:8px; border-radius:50%; background:var(--acc); }
   #log { flex:1; overflow-y:auto; padding:14px 16px; font:12.5px/1.7 Consolas,monospace;
          white-space:pre-wrap; word-break:break-all; background:var(--bg);
          user-select:text; -webkit-user-select:text; cursor:text; }
@@ -707,7 +758,12 @@ HTML = """<!DOCTYPE html>
     </div>
   </div>
   <div id="chat">
+    <div style="position:relative; flex:1; display:flex; overflow:hidden;">
     <div id="log"></div>
+    <div id="jump" onclick="jumpToLast()" title="回到我上一条消息">
+      <span class="dotp"></span>上一条消息
+    </div>
+  </div>
     <div id="approve"><span>⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
       <button class="y" onclick="answer('y')">批准</button>
       <button class="n" onclick="answer('n')">拒绝</button></div>
@@ -784,12 +840,23 @@ const PREVIEW = 5;
 const log = document.getElementById('log');
 log.addEventListener('scroll', function(){
   stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  refreshJump();
 });
+function refreshJump(){
+  const j = document.getElementById('jump');
+  j.style.display = (!stick && lastUserEl) ? 'flex' : 'none';
+}
+function jumpToLast(){
+  stick = false;
+  if(lastUserEl) lastUserEl.scrollIntoView({block: 'start'});
+  refreshJump();
+}
+let lastUserEl = null;
 function add(lines){
   if(!lines.length) return;
   for(const l of lines){
     const d = document.createElement('div');
-    if(l.indexOf('> ') === 0) d.className = 'in';
+    if(l.indexOf('> ') === 0){ d.className = 'in'; lastUserEl = d; }
     log.appendChild(d); d.textContent = l;
   }
   if(stick) log.scrollTop = log.scrollHeight;
@@ -804,6 +871,7 @@ async function tick(){
     const r = await pywebview.api.poll();
     awaiting = r.awaiting; add(r.lines); setStatus(r.running);
     document.getElementById('approve').style.display = r.awaiting ? 'flex' : 'none';
+    refreshJump();
   } catch(e) {}
 }
 let pendingImages = [];
@@ -878,9 +946,11 @@ async function removeProject(p, ev){
   refreshProjects();
 }
 async function loadSess(file){
-  log.innerHTML = ''; stick = true;
+  log.innerHTML = ''; lastUserEl = null; stick = true;
   const r = await pywebview.api.load_session(file);
+  if(r.ok){ add(r.lines || []); }
   add([r.ok ? '[已载入会话（分叉副本，原会话不动）]' : '[载入失败] ' + r.msg]);
+  refreshJump();
 }
 async function newSess(){
   const key = await pywebview.api.create_session(
@@ -906,9 +976,11 @@ async function refreshActive(){
     d.title = (s.mode==='team'?'团队':'单智能体') + ' · ' +
       (s.readonly ? '仅可查看' : s.approval==='yolo' ? '完全权限' : '工作区内修改');
     d.onclick = async function(){
-      await pywebview.api.switch_session(s.key);
-      log.innerHTML = ''; stick = true;
+      const r = await pywebview.api.switch_session(s.key);
+      log.innerHTML = ''; lastUserEl = null; stick = true;
+      add(r.lines || []);                          // 渲染该会话全部可见历史
       add(['[已切换会话] ' + s.title]);
+      refreshJump();
     };
     d.querySelector('.cx').onclick = async function(ev){
       ev.stopPropagation();

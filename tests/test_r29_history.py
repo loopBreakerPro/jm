@@ -1,0 +1,63 @@
+"""R29：切换会话保留可见历史 + 载入转写 + 进度点数据。"""
+import json
+import sys
+from pathlib import Path
+
+import config
+import session as S
+from app import Api, AgentProcess
+
+
+def _mk_session(tmp_path, name, user_text, assistant_reply):
+    S.TASK_SENTINEL_S = None
+    f = tmp_path / "sessions" / f"session-{name}.jsonl"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    S.append_event(f, {"v": 1, "type": "meta", "name": name, "model": "m"})
+    S.append_event(f, {"type": "msg", "msg": {"role": "user", "content": user_text}})
+    S.append_event(f, {"type": "msg", "msg": {"role": "assistant", "content": assistant_reply}})
+    return f
+
+
+def test_switch_returns_history(tmp_path, monkeypatch):
+    """切换会话返回该会话的累计可见历史（而不是空面板）。"""
+    monkeypatch.chdir(tmp_path)
+    import app as A
+    api = A.Api()
+    api.workdir = tmp_path
+    k1 = api.create_session("agent", "ask")
+    ap = AgentProcess("agent", tmp_path)
+    ap.lines.append("任务> ")
+    ap.lines.append("[agent] 第一轮回答")
+    api.sessions[k1] = ap
+    api.switch_session(k1)
+    k2 = api.create_session("agent", "ask")          # 切到新会话
+    assert api.active == k2
+    r = api.switch_session(k1)                        # 切回
+    assert r["ok"] and any("第一轮回答" in l for l in r["lines"])
+    assert ap.cursor == len(ap.lines)                 # 渲染后游标同步
+
+
+def test_load_session_transcript(tmp_path, monkeypatch):
+    """载入历史会话：文件转写为 [用户]/[助手] 行，多模态显示图片占位。"""
+    monkeypatch.chdir(tmp_path)
+    import app as A
+    api = A.Api()
+    api.workdir = tmp_path
+    f = _mk_session(tmp_path, "demo", "修复登录页", "已修复，测试通过")
+    r = api.load_session(str(f))
+    lines = r["lines"]
+    assert any("[用户] 修复登录页" in l for l in lines)
+    assert any("[助手] 已修复" in l for l in lines)
+
+
+def test_transcript_multimodal_placeholder(tmp_path):
+    from app import Api
+    f = tmp_path / "sessions" / "mm.jsonl"
+    f.parent.mkdir(parents=True)
+    S.append_event(f, {"v": 1, "type": "meta", "name": "m", "model": "x"})
+    S.append_event(f, {"type": "msg", "msg": {"role": "user", "content": [
+        {"type": "text", "text": "看这张图"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xxx"}}]}})
+    lines = Api._transcript_from_file(f)
+    assert any("[图片×1]" in l for l in lines)          # 图片占位而非 base64
+    assert any("看这张图" in l for l in lines)
