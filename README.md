@@ -33,6 +33,22 @@ python D:\ideaproject\pi\agent.py -C .          # 单智能体；团队：team.p
 `.env`（或系统环境变量）读取，不会在目标项目里找 Key；运行产物
 （sessions/logs/snapshots/workspace）创建在目标项目内，建议加入其 .gitignore。
 
+## 桌面版（pi.exe，双击即用）
+
+```bash
+pip install -r requirements-desktop.txt
+pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
+```
+
+- 把 `pi.exe` 和 `.env` 放同一目录，双击即用，**无需安装 Python**；
+- 界面：**选择文件夹**（智能体根目录随切换，等价 `-C`）、单智能体/团队模式、
+  实时日志流、**危险操作的批准/拒绝按钮**（终端里的 `[y/N]` 卡点变成 UI）、
+  停止（杀整个进程树）、**检查更新**（对比 GitHub Releases 最新 tag）；
+- `pi.exe --pi-cli agent|team [args...]`：打包版内置的 CLI 入口，
+  支持全部命令行参数（含 `-C`）——桌面与命令行同一引擎；
+- 发新版本：改 `config.VERSION` → 提交并打 tag → 重新构建 → 发布
+  GitHub Release（挂上新的 pi.exe），旧窗口"检查更新"即可发现。
+
 ## 工作原理
 
 ```

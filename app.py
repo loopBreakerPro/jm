@@ -1,0 +1,301 @@
+"""pi 桌面版：pywebview 窗口驱动 CLI 引擎（agent.py / team.py 子进程），零改引擎。
+
+用法:
+  python app.py                      # 开发模式打开窗口
+  pi.exe                             # PyInstaller 打包后双击即用
+  pi.exe --pi-cli agent [args...]    # 内部：以 CLI 模式运行引擎（打包版子进程走这里）
+
+打包（产物 dist/pi.exe，双击可用，无需装 Python）:
+  pip install -r requirements-desktop.txt
+  pyinstaller --onefile --windowed --name pi app.py
+
+版本更新: config.VERSION 与 GitHub Releases 最新 tag 对比（窗口内"检查更新"）；
+发新版 = 提交代码后打 tag、构建新 exe、发布 Release。
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from pathlib import Path
+
+BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) \
+    else Path(__file__).resolve().parent
+
+import config
+
+try:
+    import tools as _tools                       # 复用杀进程树
+except Exception:
+    _tools = None
+
+_APPROVAL_MARK = "[y/N]"
+
+
+class AgentProcess:
+    """以子进程方式驱动 CLI 引擎；流式收集输出行，识别审批提示。"""
+
+    def __init__(self, mode: str, cwd: Path):
+        self.mode = mode                          # "agent" | "team"
+        self.cwd = Path(cwd)
+        self.proc = None
+        self.lines = deque(maxlen=4000)
+        self.cursor = 0
+        self.awaiting = False
+        self.lock = threading.Lock()
+
+    def _argv(self):
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--pi-cli", self.mode]
+        return [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
+
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            return False
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+        self.proc = subprocess.Popen(
+            self._argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace", cwd=self.cwd, env=env)
+        threading.Thread(target=self._pump, daemon=True).start()
+        return True
+
+    def _pump(self):
+        try:
+            for line in self.proc.stdout:
+                with self.lock:
+                    self.lines.append(line.rstrip("\n"))
+                    if _APPROVAL_MARK in line:
+                        self.awaiting = True
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                if self.lines and self.lines[-1] != "(引擎已退出)":
+                    self.lines.append("(引擎已退出)")
+                self.awaiting = False
+
+    def send(self, text: str):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.flush()
+            except Exception:
+                return False
+            with self.lock:
+                self.lines.append(f"> {text}")
+                self.awaiting = False
+            return True
+        return False
+
+    def drain(self):
+        with self.lock:
+            snapshot = list(self.lines)
+        out, self.cursor = snapshot[min(self.cursor, len(snapshot)):], len(snapshot)
+        return out
+
+    def running(self):
+        return bool(self.proc and self.proc.poll() is None)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            if _tools is not None:
+                _tools._kill_tree(self.proc.pid)
+            else:
+                self.proc.kill()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+        return not self.running()
+
+
+class Api:
+    """pywebview JS 桥。"""
+
+    def __init__(self):
+        self.ap = None
+        self.workdir = BASE_DIR
+
+    # ---- 引擎控制 ----
+    def pick_folder(self):
+        import webview
+        paths = webview.create_file_dialog(webview.FOLDER_DIALOG)
+        if paths:
+            self.workdir = Path(paths[0])
+        return str(self.workdir)
+
+    def workdir_info(self):
+        return {"path": str(self.workdir)}
+
+    def ensure(self, mode):
+        if self.ap is None or self.ap.mode != mode:
+            self.ap = AgentProcess(mode, self.workdir)
+        self.ap.cwd = self.workdir
+        self.ap.start()
+        return True
+
+    def send(self, text):
+        if self.ap is None:
+            return {"ok": False, "msg": "引擎未启动"}
+        ok = self.ap.send(text)
+        return {"ok": ok, "msg": "" if ok else "引擎未运行"}
+
+    def poll(self):
+        if self.ap is None:
+            return {"lines": [], "running": False, "awaiting": False}
+        return {"lines": self.ap.drain(),
+                "running": self.ap.running(),
+                "awaiting": self.ap.awaiting}
+
+    def stop(self):
+        return self.ap.stop() if self.ap else True
+
+    # ---- 版本与更新 ----
+    def version(self):
+        return config.VERSION
+
+    def check_update(self):
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                "https://api.github.com/repos/zzq-p/jm/releases/latest",
+                headers={"User-Agent": "pi", "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                rel = json.load(r)
+            tag = (rel.get("tag_name") or "").lstrip("v")
+            if not tag:
+                return {"status": "none", "msg": "尚无发布版本（首个 Release 待发布）"}
+            if tag == config.VERSION:
+                return {"status": "latest", "msg": f"已是最新版本 v{config.VERSION}"}
+            return {"status": "update",
+                    "msg": f"发现新版本 v{tag}（当前 v{config.VERSION}）",
+                    "url": rel.get("html_url", "")}
+        except Exception as e:
+            return {"status": "error", "msg": f"检查更新失败: {type(e).__name__}"}
+
+
+HTML = """<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<style>
+  :root { --bg:#101418; --panel:#171d24; --line:#232c36; --fg:#d7dee7; --dim:#8b98a5;
+          --acc:#4da3ff; --warn:#ffb454; --ok:#7ee787; }
+  * { box-sizing:border-box; margin:0; }
+  body { background:var(--bg); color:var(--fg);
+         font-family:"Segoe UI","Microsoft YaHei",sans-serif; height:100vh;
+         display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:10px; padding:10px 14px;
+           background:var(--panel); border-bottom:1px solid var(--line); }
+  header b { font-size:15px; } .v { color:var(--dim); font-size:12px; }
+  select,button { background:#1d2630; color:var(--fg); border:1px solid var(--line);
+                  border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
+  button:hover { border-color:var(--acc); }
+  #folder { color:var(--dim); font-size:12px; flex:1; overflow:hidden;
+            text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left;}
+  #log { flex:1; overflow-y:auto; padding:12px 14px; font:12.5px/1.65 Consolas,monospace;
+         white-space:pre-wrap; word-break:break-all; }
+  #log .in { color:var(--acc); } #log .err { color:var(--warn); }
+  #bar { display:flex; gap:8px; padding:10px 14px; background:var(--panel);
+         border-top:1px solid var(--line); align-items:center; }
+  #status { font-size:12px; color:var(--dim); min-width:70px; }
+  #status.run { color:var(--ok); }
+  #input { flex:1; background:#0d1117; color:var(--fg); border:1px solid var(--line);
+           border-radius:8px; padding:9px 12px; font-size:13.5px; resize:none;
+           height:42px; }
+  #approve { display:none; gap:8px; padding:8px 14px; background:#2a2113;
+             border-top:1px solid #5a4a1f; align-items:center; }
+  #approve span { color:var(--warn); font-size:13px; flex:1; }
+  #approve button.y { border-color:var(--ok); color:var(--ok); }
+  #approve button.n { border-color:#ff7b72; color:#ff7b72; }
+</style></head><body>
+<header>
+  <b>pi · 编码智能体</b><span class="v" id="ver"></span>
+  <select id="mode"><option value="agent">单智能体</option><option value="team">团队</option></select>
+  <button onclick="pick()">选择文件夹</button>
+  <button onclick="checkUpdate()">检查更新</button>
+  <span id="folder" title=""></span>
+</header>
+<div id="log"></div>
+<div id="approve"><span>⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
+  <button class="y" onclick="answer('y')">批准</button>
+  <button class="n" onclick="answer('n')">拒绝</button></div>
+<div id="bar">
+  <span id="status">空闲</span>
+  <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
+  <button onclick="stopAll()">停止</button>
+  <button onclick="send()">发送</button>
+</div>
+<script>
+let awaiting = false;
+const log = document.getElementById('log');
+function add(lines){ for(const l of lines){ const d=document.createElement('div');
+  if(l.startsWith('> ')) d.className='in'; log.appendChild(d); d.textContent=l; }
+  log.scrollTop = log.scrollHeight; }
+function setStatus(r){ const s=document.getElementById('status');
+  s.textContent = awaiting?'待审批':(r?'运行中':'空闲'); s.className = r?'run':''; }
+async function tick(){ try{ const r = await pywebview.api.poll();
+  awaiting = r.awaiting; add(r.lines); setStatus(r.running);
+  document.getElementById('approve').style.display = r.awaiting?'flex':'none';
+  }catch(e){} }
+async function send(){ const t = document.getElementById('input');
+  const text = t.value.trim(); if(!text) return;
+  if(!awaiting){ await pywebview.api.ensure(document.getElementById('mode').value); }
+  await pywebview.api.send(text); t.value=''; tick(); }
+async function answer(c){ await pywebview.api.send(c); }
+async function pick(){ const p = await pywebview.api.pick_folder();
+  document.getElementById('folder').textContent = p;
+  document.getElementById('folder').title = p; add(['[已切换工作目录] ' + p]); }
+async function checkUpdate(){ const r = await pywebview.api.check_update();
+  add(['[更新] ' + r.msg]);
+  if(r.status==='update' && r.url){ if(confirm(r.msg + '\\n\\n前往下载页？')) window.open(r.url); } }
+function stopAll(){ pywebview.api.stop().then(()=>add(['[已停止当前引擎进程树]'])); }
+document.getElementById('input').addEventListener('keydown', e=>{
+  if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
+window.addEventListener('pywebviewready', async ()=>{
+  document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
+  const w = await pywebview.api.workdir_info();
+  document.getElementById('folder').textContent = w.path;
+  setInterval(tick, 400);
+  add(['就绪。先"选择文件夹"定位到你的项目，然后输入任务。']);
+});
+</script></body></html>"""
+
+
+def run_window():
+    import webview
+    api = Api()
+    webview.create_window(f"pi · 编码智能体 v{config.VERSION}", html=HTML,
+                          js_api=api, width=1100, height=780, min_size=(820, 560))
+    if os.environ.get("PI_AUTOCLOSE"):            # 烟雾测试：几秒后自动关窗
+        import threading
+
+        def _close():
+            try:
+                webview.windows[0].destroy()
+            except Exception:
+                pass
+        threading.Timer(float(os.environ["PI_AUTOCLOSE"]), _close).start()
+    webview.start()
+
+
+def main():
+    argv = sys.argv[1:]
+    if "--pi-cli" in argv:                        # 打包版子进程入口
+        argv = [a for a in argv if a != "--pi-cli"]
+        mode = argv[0] if argv and argv[0] in ("agent", "team") else "agent"
+        sys.argv = [f"{mode}.py"] + argv[1:]
+        if mode == "team":
+            import team
+            team.main()
+        else:
+            import agent
+            agent.main()
+        return
+    run_window()
+
+
+if __name__ == "__main__":
+    main()

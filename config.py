@@ -1,6 +1,10 @@
 """配置：从环境变量或项目根目录的 .env 文件读取，适配任何 OpenAI 兼容接口。"""
 import os
+import sys
 from pathlib import Path
+
+# 版本号：桌面版"检查更新"以此与 GitHub Releases 最新 tag 对比
+VERSION = "0.1.0"
 
 
 def _load_dotenv(path) -> None:
@@ -14,9 +18,11 @@ def _load_dotenv(path) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-# 凭据/配置优先从 pi 安装目录读取（在任意项目文件夹启动也能找到 Key，不污染目标项目）；
-# 当前目录的 .env 只补充覆盖剩余未设置的项
-_load_dotenv(Path(__file__).resolve().parent / ".env")
+# 凭据/配置优先从 pi 安装目录读取（在任意项目文件夹启动也能找到 Key，不污染目标项目；
+# 打包成 exe 后随 exe 所在目录走）；当前目录的 .env 只补充覆盖剩余未设置的项
+_HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) \
+    else Path(__file__).resolve().parent
+_load_dotenv(_HERE / ".env")
 _load_dotenv(".env")
 
 # 默认指向智谱 GLM；换服务商只需在 .env 里改这三个变量（见 README.md）
