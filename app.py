@@ -542,9 +542,27 @@ class Api:
 
     @staticmethod
     def _transcript_from_file(file, cap: int = 160):
-        """会话 JSONL → 可读转写行（最新 cap 行）。多模态 content 取文本部分，
-        图片显示占位；工具调用显示工具名。"""
+        """会话 JSONL → 完整可读转写（最新 cap 行）：用户/助手全文预览、
+        每次工具调用带结果、多模态图片显示占位。"""
         lines = []
+        pending = {}                         # tool_call_id -> 工具名
+        limit = 420                          # 单条消息预览的字符上限
+
+        def emit(label, text, extra_limit=None):
+            text = (text or "").strip()
+            if not text:
+                return
+            cap_n = extra_limit or limit
+            segs, total = [], 0
+            for ln in text.splitlines():
+                if total + len(ln) > cap_n:
+                    segs.append(ln[:max(0, cap_n - total)] + " …(截断)")
+                    break
+                segs.append(ln)
+                total += len(ln)
+            lines.append(label + segs[0])
+            lines.extend("    " + s for s in segs[1:])
+
         try:
             with open(file, encoding="utf-8") as fh:
                 for raw in fh:
@@ -553,26 +571,35 @@ class Api:
                     except ValueError:
                         continue
                     m = ev.get("msg") or {}
-                    role, text = m.get("role"), ""
+                    role = m.get("role")
+                    if role == "assistant" and m.get("tool_calls"):
+                        for tc in m["tool_calls"]:
+                            fn = tc.get("function", {}) or {}
+                            fname = fn.get("name", "?")
+                            pending[tc.get("id")] = fname
+                            emit("[调用] ", fname + " " + str(fn.get("arguments", ""))[:100],
+                                 120)
+                        continue
                     c = m.get("content")
+                    text = ""
                     if isinstance(c, str):
-                        text = c.strip()
-                    elif isinstance(c, list):     # 多模态：只取文本块，图片占位
-                        text = " ".join(p.get("text", "") for p in c
-                                        if isinstance(p, dict) and p.get("type") == "text")
+                        text = c
+                    elif isinstance(c, list):     # 多模态：文本 + 图片占位
+                        text = "\n".join(p.get("text", "") for p in c
+                                         if isinstance(p, dict) and p.get("type") == "text")
                         n_img = sum(1 for p in c if isinstance(p, dict)
                                     and p.get("type") == "image_url")
                         if n_img:
-                            text += f" [图片×{n_img}]"
-                    text = text.strip()
-                    if role == "user" and text:
-                        lines.append("[用户] " + text.splitlines()[0][:80])
-                    elif role == "assistant" and text:
-                        lines.append("[助手] " + text.splitlines()[0][:80])
-                    elif role == "assistant" and m.get("tool_calls"):
-                        names = ",".join(tc.get("function", {}).get("name", "?")
-                                         for tc in m["tool_calls"])
-                        lines.append("[助手] 调用工具: " + names)
+                            text += f"\n[图片×{n_img}]"
+                    if role == "user":
+                        emit("[用户] ", text)
+                    elif role == "assistant" and text.strip():
+                        emit("[助手] ", text)
+                    elif role == "tool":
+                        name = pending.get(m.get("tool_call_id"), "工具")
+                        body = str(m.get("content") or "").strip()
+                        body = body.replace("\n", " ⏎ ") if body else "（空）"
+                        emit("    └ [" + name + "] ", body, 180)
         except OSError:
             pass
         return lines[-cap:]

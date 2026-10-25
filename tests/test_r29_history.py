@@ -37,17 +37,34 @@ def test_switch_returns_history(tmp_path, monkeypatch):
     assert ap.cursor == len(ap.lines)                 # 渲染后游标同步
 
 
-def test_load_session_transcript(tmp_path, monkeypatch):
-    """载入历史会话：文件转写为 [用户]/[助手] 行，多模态显示图片占位。"""
+def test_load_session_transcript_full(tmp_path, monkeypatch):
+    """转写包含助手全文与工具结果（修复前只有碎片，看不到回复内容）。"""
     monkeypatch.chdir(tmp_path)
     import app as A
     api = A.Api()
     api.workdir = tmp_path
-    f = _mk_session(tmp_path, "demo", "修复登录页", "已修复，测试通过")
+    f = tmp_path / "sessions" / "full.jsonl"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    S.append_event(f, {"v": 1, "type": "meta", "name": "m", "model": "x"})
+    S.append_event(f, {"type": "msg", "msg": {"role": "user", "content": "修复登录页"}})
+    S.append_event(f, {"type": "msg", "msg": {"role": "assistant", "content":
+                   "我先看项目结构。"}})
+    S.append_event(f, {"type": "msg", "msg": {"role": "assistant", "content": "",
+                   "tool_calls": [{"id": "t1", "type": "function",
+                                   "function": {"name": "run_command",
+                                                "arguments": json.dumps({"cmd": "dir"})}}]}})
+    S.append_event(f, {"type": "msg", "msg": {"role": "tool", "tool_call_id": "t1",
+                   "content": "exit_code=0\nREADME.md"}})
+    S.append_event(f, {"type": "msg", "msg": {"role": "assistant", "content":
+                   "## 完成情况\n登录页已修复，测试全部通过。"}})
     r = api.load_session(str(f))
     lines = r["lines"]
     assert any("[用户] 修复登录页" in l for l in lines)
-    assert any("[助手] 已修复" in l for l in lines)
+    assert any("[助手] 我先看项目结构" in l for l in lines)
+    assert any("[调用] run_command" in l for l in lines)
+    assert any("└ [run_command]" in l for l in lines)              # 工具结果（修复前缺失）
+    assert any("README.md" in l for l in lines)
+    assert any("登录页已修复，测试全部通过" in l for l in lines)  # 最终回答全文（修复前缺失）
 
 
 def test_transcript_multimodal_placeholder(tmp_path):
