@@ -227,6 +227,46 @@ class Api:
             self._save_settings(data)
         return {"ok": True}
 
+    def fetch_models(self, base_url, api_key):
+        """拉取提供商的模型列表（OpenAI 兼容 GET /models）。
+        返回 {"ok": True, "models": [...]} 或 {"ok": False, "msg": 原因}。
+        用户主动点击触发，不记录密钥到任何日志。"""
+        import urllib.request
+        import urllib.error
+        base = str(base_url or "").strip().rstrip("/")
+        key = str(api_key or "").strip()
+        if not base or not key:
+            return {"ok": False, "msg": "请先填写 BASE_URL 和 API_KEY"}
+        url = base + "/models"
+        try:
+            req = urllib.request.Request(
+                url, headers={"Authorization": f"Bearer {key}",
+                              "User-Agent": "pi", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")[:120]
+            except Exception:
+                pass
+            return {"ok": False, "msg": f"HTTP {e.code}（Key 无效或该服务不支持 /models）{(': ' + body) if body else ''}"}
+        except Exception as e:
+            return {"ok": False, "msg": f"{type(e).__name__}: {str(e)[:120]}"}
+        # 防御性解析：标准 {"data":[{"id":..}]}，兼容裸数组与 {"models":[...]}
+        ids = []
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            ids = [m.get("id") for m in data["data"] if isinstance(m, dict) and m.get("id")]
+        elif isinstance(data, dict) and isinstance(data.get("models"), list):
+            ids = [m.get("id") if isinstance(m, dict) else m for m in data["models"]]
+            ids = [i for i in ids if isinstance(i, str)]
+        elif isinstance(data, list):
+            ids = [m.get("id") if isinstance(m, dict) else m for m in data]
+            ids = [i for i in ids if isinstance(i, str)]
+        if not ids:
+            return {"ok": False, "msg": "响应里没有模型列表（该服务可能不支持 /models，可手动填写）"}
+        return {"ok": True, "models": sorted(ids)}
+
     def get_provider_key(self, index):
         """编辑时回填完整 Key（本地文件本就明文存储，避免假掩码改坏密钥）。"""
         data = self._load_settings()
@@ -851,6 +891,25 @@ async function useProv(index){
   add(['[模型切换] 对新启动的会话生效。']);
   renderProvs();
 }
+async function fetchModels(){
+  const url = document.getElementById('f_url').value;
+  const key = document.getElementById('f_key').value;
+  const err = document.getElementById('f_err');
+  err.style.display = 'block'; err.style.color = 'var(--dim)';
+  err.textContent = '正在获取模型列表…';
+  const r = await pywebview.api.fetch_models(url, key);
+  const dl = document.getElementById('f_models_list'); dl.innerHTML = '';
+  if(!r.ok){
+    err.style.color = '#cf222e';
+    err.textContent = '获取失败：' + r.msg + '（仍可手动输入模型名）';
+    return;
+  }
+  for(const m of r.models){
+    const o = document.createElement('option'); o.value = m; dl.appendChild(o);
+  }
+  err.style.color = 'var(--ok)';
+  err.textContent = '获取到 ' + r.models.length + ' 个模型，点击输入框即可下拉选择';
+}
 async function saveProv(){
   const payload = {
     name: document.getElementById('f_name').value,
@@ -963,8 +1022,12 @@ window.addEventListener('pywebviewready', async function(){
       <input id="f_url" placeholder="https://api.deepseek.com">
       <label>API_KEY</label>
       <input id="f_key" type="password" placeholder="sk-...">
-      <label>模型</label>
-      <input id="f_model" placeholder="deepseek-chat">
+      <label>模型（可点「获取模型」下拉选择，也可手动输入）</label>
+      <div style="display:flex; gap:6px;">
+        <input id="f_model" list="f_models_list" placeholder="deepseek-chat" style="flex:1;">
+        <button onclick="fetchModels()" style="flex:none;">获取模型</button>
+      </div>
+      <datalist id="f_models_list"></datalist>
       <label>规划模型（可选，总代理/规划用，如 deepseek-reasoner）</label>
       <input id="f_planner" placeholder="留空则与模型一致">
       <div class="err" id="f_err"></div>
