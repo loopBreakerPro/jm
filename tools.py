@@ -155,9 +155,12 @@ _BOM = b"\xef\xbb\xbf"
 
 
 def _confirm(prompt: str) -> bool:
-    """审批确认：yolo 模式自动批准（会话级"完全权限"），否则人工应答。"""
+    """审批确认：yolo 自动批准；有 stdin 分发器时走它（避免与追加指令抢输入）。"""
     if config.APPROVAL_MODE == "yolo":
         return True
+    import stdin_broker
+    if stdin_broker.active():
+        return stdin_broker.get().ask(prompt)
     return input(prompt).strip().lower() in ("y", "yes")
 
 

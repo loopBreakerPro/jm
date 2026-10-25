@@ -281,6 +281,8 @@ class TeamAgent:
 
 def main():
     config.force_utf8_stdio()
+    import stdin_broker
+    stdin_broker.start()
     argv = sys.argv[1:]
     if argv and argv[0] in ("-C", "--cd"):           # 切到目标项目文件夹工作
         if len(argv) < 2:
@@ -310,7 +312,8 @@ def main():
         try:
             while True:
                 try:
-                    task, images = parse_task_line(input("\n任务> "))
+                    task, images = parse_task_line(
+                        stdin_broker.get().next_task("\n任务> ") or "")
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not _stdout_is_tty():

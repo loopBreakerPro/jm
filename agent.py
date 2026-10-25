@@ -442,6 +442,23 @@ class CodingAgent:
             if last_prompt_tokens and (last_prompt_tokens
                                        > config.CONTEXT_TOKENS * 0.75):
                 self._write_handoff(task)
+            # 用户在执行过程中追加的指令：注入当前对话（明确要求"调整而非重开"）
+            try:
+                import stdin_broker
+                if stdin_broker.active():
+                    for g in stdin_broker.get().drain_guidance():
+                        if not g.strip():
+                            continue
+                        msg = {"role": "user",
+                               "content": ("（用户在执行过程中的追加指令，针对当前任务："
+                                           "请据此调整当前工作，不要重开任务）"
+                                           + chr(10) + g[:2000])}
+                        self.messages.append(msg)
+                        self._persist(msg)
+                        journal.log_event(self.name, "guidance", text=g[:200])
+                        print(f"  [{self.name}] 收到追加指令: {g[:80]}")
+            except Exception:
+                pass
             # 上一轮工具组已闭合、本次模型调用之前，做一次压缩检查
             # （实测 token + 实测增长率优先，无数据时退回字符水位预热）
             self.messages, _ = maybe_compact(
@@ -559,11 +576,35 @@ class CodingAgent:
             print(f"\n[{self.name}] {stop_reason}")
         else:
             print(f"\n[{self.name}] 已达到最大轮数限制，未给出总结。")
-        delta = self.toolset.file_changes - changes_at_start
-        if delta > 0:
-            print(f"[{self.name}] 补偿指引：本次任务未完成，期间产生 {delta} 次文件改动，"
-                  f"可用 python agent.py --undo {delta} 回滚到任务开始前的状态。")
+        self._abort_summary(changes_at_start)
         return None
+
+    def _abort_summary(self, changes_at_start: int) -> None:
+        """任务被中止（轮数上限/打转/预算）时的收尾：写交接笔记 + 打印可续跑摘要。
+
+        修复前：中止只打印一行原因——不留交接、不说明已完成什么，
+        下一轮等于从零开始（Codex 的 handoff 范式正是为解决这个）。"""
+        try:
+            self._write_handoff(self._task_text)
+            note = handoff.path_for(self.toolset.root)
+            delta = self.toolset.file_changes - changes_at_start
+            changed = sorted(self.toolset.changed_paths)
+            refusals = sorted(getattr(self.toolset, "refusal_log", []) or [])
+            print(f"[{self.name}] ── 中止摘要（可续跑）──")
+            print(f"[{self.name}] 目标: {(self._task_text or '')[:120]}")
+            if delta > 0:
+                print(f"[{self.name}] 本次改动 {delta} 次，涉及文件: "
+                      f"{', '.join(changed[:8])}{' 等' if len(changed) > 8 else ''}")
+                print(f"[{self.name}] 补偿：python agent.py --undo {delta} 可回滚到任务开始前")
+            if refusals:
+                print(f"[{self.name}] 被拒绝的操作（不要再试）: {refusals[0][:80]}")
+            print(f"[{self.name}] 交接笔记: {note}" if note.exists() else
+                  f"[{self.name}] 交接笔记写入失败（不影响续跑）")
+            where = f"，或 python agent.py --resume {self.session_file}" \
+                if self.session_file else ""
+            print(f"[{self.name}] 续跑：新任务里说明「继续上次未完成的工作」{where}")
+        except Exception:
+            pass
 
     def _log_end(self, status, turns, t0, tokens_in, tokens_out):
         fields = {"status": status, "turns": turns,
@@ -738,6 +779,17 @@ class CodingAgent:
         return d
 
 
+def _save_plan(text: str) -> None:
+    """计划模式产出落盘 .pi/plan.md，供用户确认后交给执行模式。"""
+    try:
+        p = Path.cwd() / ".pi" / "plan.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(strip_surrogates(text).strip() + "\n", encoding="utf-8")
+        print(f"[计划] 已保存: {p}（确认后去掉 --plan 再让它执行）")
+    except OSError as e:
+        print(f"[计划] 保存失败: {e}")
+
+
 def main():
     config.force_utf8_stdio()      # 管道/冻结环境下 stdin 默认 GBK，读 GUI 输入会乱码
     argv = sys.argv[1:]
@@ -762,8 +814,14 @@ def main():
         for line in snapshot.restore(Path.cwd(), n):
             print(line)
         return
+    import stdin_broker
+    stdin_broker.start()          # 单一读线程：任务/审批/追加指令统一分派
     read_only = "--read-only" in argv
     argv = [a for a in argv if a != "--read-only"]
+    plan_mode = "--plan" in argv            # 计划模式：只读调研 → 出计划 → 待确认
+    argv = [a for a in argv if a != "--plan"]
+    if plan_mode:
+        read_only = True                    # 计划模式不写任何文件
     if "--build-image" in argv:            # 构建沙箱镜像（需要 Docker + 源码）
         argv.remove("--build-image")
         import sandbox
@@ -817,6 +875,15 @@ def main():
             sys.exit(f"无法恢复会话: {e}")
         rest = argv[2:] if len(argv) > 1 and argv[0] == "--resume" else argv[1:]
         print(f"已恢复会话（fork 自 {path}），继续对话。")
+    elif plan_mode:
+        agent = CodingAgent(
+            system_prompt=SYSTEM_PROMPT + "\n\n当前为【计划模式】：你没有写文件/执行命令的工具，"
+            "只做只读调研并产出可执行计划。计划必须包含：\n"
+            "1) 目标与验收标准；2) 分步骤（每步改哪些文件、做什么）；"
+            "3) 风险与回滚方式；4) 需要用户确认的决策点。\n"
+            "不要写代码实现，等用户确认计划后再执行。",
+            toolset=Toolset(Path.cwd(), "readonly", name="main"))
+        rest = argv
     elif read_only:
         agent = CodingAgent(
             system_prompt=SYSTEM_PROMPT + "\n\n当前为只读分析模式：没有写文件与执行命令"
@@ -831,20 +898,25 @@ def main():
         if agent.session_file:
             print(f"本会话记录: {agent.session_file}")
         if rest:
-            agent.run(" ".join(rest))
+            result = agent.run(" ".join(rest))
+            if plan_mode and result:
+                _save_plan(result)
         else:
-            mode = "（只读分析模式）" if read_only else ""
+            mode = "（计划模式·只读）" if plan_mode else ("（只读分析模式）" if read_only else "")
             print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，exit 退出。")
             while True:
                 try:
-                    task, images = parse_task_line(input("\n任务> "))
+                    task, images = parse_task_line(
+                        stdin_broker.get().next_task("\n任务> ") or "")
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not _stdout_is_tty():
                     print()      # 管道模式无回显换行：补齐，避免后续协议行挂在提示符后
                 if not task or task.lower() in ("exit", "quit"):
                     break
-                agent.run(task, images=images)
+                result = agent.run(task, images=images)
+                if plan_mode and result:
+                    _save_plan(result)
     finally:
         agent.close()
 
