@@ -60,6 +60,7 @@ class TeamAgent:
         self._lock = threading.Lock()
         self._coordinator = None
         self._loaded = {}       # resume 时注入的历史消息（coordinator / worker:N）
+        self._worker_fails = {} # 子代理连续失败计数（熔断依据）
 
     # ---------- 子代理管理 ----------
 
@@ -90,11 +91,15 @@ class TeamAgent:
     # ---------- 总代理可调度的工具 ----------
 
     def dispatch(self, worker: int, task: str) -> str:
-        """把任务指派给指定编号的子代理，同步执行并返回其总结报告。"""
+        """把任务指派给指定编号的子代理，同步执行并返回其总结报告。
+        连续失败 3 次的子代理进入熔断：改派其他子代理，防止死循环空转。"""
         worker = self._check_id(worker)
         with self._lock:
             if worker in self._busy:
                 return f"{worker} 号子代理正在忙，请稍后再指派，或改派其他空闲子代理"
+            if self._worker_fails.get(worker, 0) >= 3:
+                return (f"{worker} 号子代理已连续失败 3 次，熔断中。"
+                        f"请改派其他子代理，或把任务拆小后重试")
             self._busy.add(worker)
         try:
             try:
@@ -102,10 +107,21 @@ class TeamAgent:
             except Exception:      # 网络/瞬时故障自动重试一次
                 time.sleep(2)
                 report = self._get_worker(worker).run(task)
+        except Exception as e:
+            with self._lock:
+                self._worker_fails[worker] = self._worker_fails.get(worker, 0) + 1
+                self._busy.discard(worker)
+            return (f"----- {worker} 号子代理执行异常 -----\n"
+                    f"{type(e).__name__}: {str(e)[:200]}\n（已计入熔断计数）")
         finally:
             with self._lock:
                 self._busy.discard(worker)
-        # 子代理报告同样要脱敏——"只有几百 token"不等于安全
+        with self._lock:
+            if report is None:
+                self._worker_fails[worker] = self._worker_fails.get(worker, 0) + 1
+            else:
+                self._worker_fails[worker] = 0
+        # 子代理报告同样要脱敏——"只有几百 token"不默认安全
         return f"----- {worker} 号子代理报告 -----\n{redact(report or '（未给出总结，可能达到轮数上限）')}"
 
     def dispatch_parallel(self, assignments) -> str:

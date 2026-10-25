@@ -52,6 +52,8 @@ def run_task(task_dir: Path) -> bool:
     rec = {"id": task_dir.name, "pass": r.returncode == 0, "exit": r.returncode,
            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
            "wall_s": round(time.monotonic() - t0, 1),
+           "turns": getattr(agent, "last_turns", 0),
+           "run_id": getattr(agent, "_run_id", ""),
            "file_changes": agent.toolset.file_changes,
            "check_out": ((r.stdout or "") + (r.stderr or ""))[:400]}
     with open(ROOT / "evals" / "results.jsonl", "a", encoding="utf-8") as f:

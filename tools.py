@@ -106,6 +106,9 @@ _ENV_ERR = re.compile(
     r"|Permission denied|拒绝访问|No such file or directory",
     re.IGNORECASE)
 
+# 假成功特征：退出码 0 但输出含错误关键词（HTTP 200 ≠ 业务成功）
+_FAKE_OK = re.compile(r"(?i)\b(error|failed|failure|traceback|exception|fatal)\b")
+
 # 审批/拒绝/越权记录的输出特征：命中任意一条的工具结果永不压缩（compact.py 引用）
 REFUSAL_MARKERS = (
     "用户拒绝了该命令",
@@ -235,6 +238,7 @@ class Toolset:
         self.successful_cmds = 0     # exit_code=0 的命令次数
         self.write_attempts = 0      # 写/改尝试次数（含失败：活跃度信号，防误杀修复流程）
         self.cmd_attempts = 0        # 命令执行尝试次数（含失败）
+        self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}              # path -> st_mtime_ns，外部修改检测
         self._extra_ignores = self._load_gitignore()
 
@@ -592,6 +596,14 @@ class Toolset:
             self.successful_cmds += 1
         out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
         result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
+        if p.returncode == 0 and _FAKE_OK.search(out_full):
+            result += ("\n⚠ 疑似假成功：退出码为 0，但输出含错误特征"
+                       "（HTTP 200/退出码 0 不等于业务成功），请核实业务结果")
+        prev, n = self._cmd_streak or (None, 0)
+        self._cmd_streak = (cmd, n + 1) if prev == cmd else (cmd, 1)
+        if self._cmd_streak[1] >= 3:
+            result += (f"\n⚠ 幂等警示：该命令已连续执行 {self._cmd_streak[1]} 次。"
+                       f"若含副作用（写入/删除/发送），请确认不是重复执行")
         outcome = ("ok" if p.returncode == 0
                    else ("env" if _ENV_ERR.search(out_full) else "code"))
         journal.log_event(self.name, "cmd", cmd=cmd[:200],

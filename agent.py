@@ -17,6 +17,7 @@
 import json
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import openai
@@ -112,6 +113,8 @@ class CodingAgent:
                           "content": self._system_base + _project_instructions(self.toolset.root)}]
         self._mcp_clients = self._load_mcp()
         self.session_file = None
+        self._run_id = None         # 每次 run() 生成，贯穿该任务全部日志事件（Trace ID）
+        self.last_turns = 0         # 上次任务实际轮数（评测轨迹数据）
         if config.SESSION_AUTOSAVE:
             self.session_file = session.new_session_path(name)
             session.write_meta(self.session_file, name, model=self.model)
@@ -207,6 +210,8 @@ class CodingAgent:
         """执行任务直到模型给出纯文本总结；返回总结文本（中止/达上限则返回 None）。"""
         max_turns = max_turns or config.MAX_TURNS
         self._refresh_system_prompt()
+        self._run_id = uuid.uuid4().hex[:8]
+        changes_at_start = self.toolset.file_changes
         self.messages.append({"role": "user", "content": task})
         self._persist(self.messages[-1])
         journal.log_event(self.name, "run_start", task=task[:200])
@@ -234,6 +239,7 @@ class CodingAgent:
             try:
                 resp = self._chat()
             except Exception as e:
+                self.last_turns = turn + 1
                 self._log_end("api_error", turn + 1, t0, tokens_in, tokens_out)
                 where = f"，可用 python agent.py --resume {self.session_file} 续跑" \
                     if self.session_file else ""
@@ -253,6 +259,7 @@ class CodingAgent:
             self.messages.append(self._assistant_to_dict(msg))
             self._persist(self.messages[-1])
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
+                self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
                 print(f"\n[{self.name}] {msg.content}")
                 return msg.content
@@ -261,6 +268,13 @@ class CodingAgent:
                 self.messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": output})
                 self._persist(self.messages[-1])
+            # 防路径坍塌：每 8 轮注入原始任务自查提醒，抑制长链路目标漂移
+            if (turn + 1) % 8 == 0:
+                reminder = {"role": "user",
+                            "content": f"（系统提醒，非新的用户指令）请对照原始任务自查："
+                                       f"{task[:200]}\n当前进展是否偏离目标？已完成的部分是否已验证？"}
+                self.messages.append(reminder)
+                self._persist(reminder)
             # 打转检测：本轮完全没有任何动作（未写、未执行命令）才视为无进展。
             # 失败的编辑尝试和失败的基线命令都是活跃信号——修复流程不该被误杀
             if (self.toolset.file_changes, self.toolset.successful_cmds,
@@ -268,18 +282,24 @@ class CodingAgent:
                 stale_rounds += 1
             else:
                 stale_rounds = 0
+        self.last_turns = turn + 1
         self._log_end(stop_reason or "max_turns", turn + 1, t0, tokens_in, tokens_out)
         if stop_reason:
             print(f"\n[{self.name}] {stop_reason}")
         else:
             print(f"\n[{self.name}] 已达到最大轮数限制，未给出总结。")
+        delta = self.toolset.file_changes - changes_at_start
+        if delta > 0:
+            print(f"[{self.name}] 补偿指引：本次任务未完成，期间产生 {delta} 次文件改动，"
+                  f"可用 python agent.py --undo {delta} 回滚到任务开始前的状态。")
         return None
 
     def _log_end(self, status, turns, t0, tokens_in, tokens_out):
         fields = {"status": status, "turns": turns,
                   "wall_ms": int((time.monotonic() - t0) * 1000),
                   "file_changes": self.toolset.file_changes,
-                  "tokens_in": tokens_in, "tokens_out": tokens_out}
+                  "tokens_in": tokens_in, "tokens_out": tokens_out,
+                  "run_id": self._run_id}
         if config.COST_PER_MTOK_IN > 0 or config.COST_PER_MTOK_OUT > 0:
             fields["cost_usd"] = round(
                 tokens_in / 1e6 * config.COST_PER_MTOK_IN
@@ -298,7 +318,7 @@ class CodingAgent:
             journal.log_event(self.name, "tool", tool=name,
                               args=json.dumps(args, ensure_ascii=False)[:300],
                               ms=int((time.monotonic() - t0) * 1000),
-                              out_chars=len(result))
+                              out_chars=len(result), run_id=self._run_id)
             return result
         except Exception as e:              # 工具报错也喂回给模型，让它自己调整
             error = f"工具执行错误: {type(e).__name__}: {e}"
