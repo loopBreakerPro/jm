@@ -361,7 +361,7 @@ class Api:
             self._save_registry(projects)
         out = []
         for p in projects:
-            d = Path(p) / "sessions"
+            d = Path(p) / config.SESSION_DIR
             files = (sorted(d.glob("session-*.jsonl"),
                             key=lambda x: x.stat().st_mtime, reverse=True)
                      if d.exists() else [])
@@ -490,7 +490,7 @@ class Api:
     # ---- 会话管理 ----
     def list_sessions(self):
         """当前工作目录的历史会话（最新在前），标题取首条用户任务。"""
-        d = self.workdir / "sessions"
+        d = Path(self.workdir) / config.SESSION_DIR
         out = []
         if d.exists():
             files = sorted(d.glob("session-*.jsonl"),
@@ -613,8 +613,12 @@ class Api:
 
     def run_changes(self):
         """GUI「改动」面板：最近的文件改动（含 diff 摘要），供人工复核
-        ——防 reward-hacking 的可见性入口（配合测试运行摘要警示）。"""
-        f = Path(config.LOG_DIR) / "steps.jsonl"
+        ——防 reward-hacking 的可见性入口（配合测试运行摘要警示）。
+
+        日志由引擎写在**项目目录**（引擎 cwd=项目根），因此这里必须与
+        workdir 拼接；直接用相对路径会读到 GUI 自身目录（dist/logs）而永远是空。
+        """
+        f = Path(self.workdir) / config.LOG_DIR / "steps.jsonl"
         out = []
         if f.exists():
             for line in f.read_text(encoding="utf-8").splitlines()[-500:]:

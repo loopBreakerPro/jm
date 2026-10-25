@@ -131,3 +131,27 @@ def test_run_changes_panel(tmp_path, monkeypatch, config_module):
     assert any(e["path"] == "a.txt" and "+new" in e["diff"] for e in changes)
     summary = api.run_changes_summary()
     assert any(s["path"] == "a.txt" for s in summary)
+
+
+def test_run_changes_reads_project_dir_not_gui_cwd(tmp_path, monkeypatch, config_module):
+    """修复前：GUI 的「改动」面板用相对路径读日志，实际读到 GUI 自身目录
+    （dist/logs，永远为空）；日志实际写在引擎的项目目录下。"""
+    gui_cwd = tmp_path / "gui"; gui_cwd.mkdir()
+    project = tmp_path / "proj"; (project / "logs").mkdir(parents=True)
+    monkeypatch.chdir(gui_cwd)                       # 模拟 GUI 进程 CWD
+    config_module.LOG_DIR = "logs"
+    # 引擎写在项目目录的日志
+    rec = {"time": "t", "agent": "a", "kind": "edit", "path": "src/x.py",
+           "diff": "-old\n+new"}
+    (project / "logs" / "steps.jsonl").write_text(
+        json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    from app import Api
+    api = Api()
+    api.workdir = project
+    changes = api.run_changes()
+    assert any(c["path"] == "src/x.py" for c in changes)   # 修复前：空列表
+    # GUI 自身目录里的同名日志不应被读到
+    (gui_cwd / "logs").mkdir()
+    (gui_cwd / "logs" / "steps.jsonl").write_text(
+        json.dumps({"kind": "edit", "path": "WRONG.py", "diff": ""}) + "\n", encoding="utf-8")
+    assert not any(c["path"] == "WRONG.py" for c in api.run_changes())
