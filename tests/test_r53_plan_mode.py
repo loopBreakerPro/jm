@@ -139,8 +139,11 @@ def test_engine_emits_thinking_and_idle(tmp_path, monkeypatch, config_module, ca
     a.close()
     a._stdout_is_tty = lambda: False
     from types import SimpleNamespace
-    a._chat = lambda: SimpleNamespace(pi_streamed=True, choices=[SimpleNamespace(
+    config_module.STREAM = False          # 走非流式路径，仍经过 _chat（thinking 在此发出）
+    resp = SimpleNamespace(usage=None, choices=[SimpleNamespace(
         message=SimpleNamespace(content="完成", tool_calls=None))])
+    a.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=lambda **kw: resp)))
     a.run("x", max_turns=2)
     out = capsys.readouterr().out
     assert config.STATUS_SENTINEL + '{"state": "thinking"}' in out or "thinking" in out
