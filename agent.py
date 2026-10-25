@@ -41,6 +41,14 @@ from tools import Toolset
 TASK_SENTINEL = config.TASK_SENTINEL
 
 
+def _stdout_is_tty() -> bool:
+    """是否真实终端（决定流式/工具事件走纯文本还是协议行）。"""
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def parse_task_line(line: str):
     """解析任务输入行，返回 (task, images)。
 
@@ -234,6 +242,27 @@ class CodingAgent:
             except Exception:
                 pass
 
+    @staticmethod
+    def _historical_changed_paths(messages):
+        """从会话历史里提取已改动文件（write_file/edit_file 的 path 参数）。
+
+        用于 resume：跨会话恢复"哪些文件已被改过"这一事实，否则分叉后的新引擎
+        认为本回合只改了测试文件，误报 reward hacking（已实测）。"""
+        paths = set()
+        for m in messages:
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") not in ("write_file", "edit_file"):
+                    continue
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except ValueError:
+                    continue
+                p = args.get("path")
+                if isinstance(p, str) and p.strip():
+                    paths.add(p.replace("\\", "/"))
+        return paths
+
     @classmethod
     def resume(cls, path) -> "CodingAgent":
         """从会话文件恢复：重放历史到内存，后续写入分叉的新文件，原文件不可变。"""
@@ -243,6 +272,9 @@ class CodingAgent:
         a.session_file = session.new_session_path(a.name)
         session.write_meta(a.session_file, a.name, forked_from=path)
         a.messages = list(messages)
+        hist = a._historical_changed_paths(a.messages)
+        a.toolset.changed_paths |= hist          # 恢复"已改过"的事实（跨会话不失忆）
+        a.toolset.reported_changes |= hist       # 历史改动已报告过，不重复告警
         for m in a.messages:
             a._persist(m)
         if old and old.exists():
@@ -726,6 +758,8 @@ def main():
                     task, images = parse_task_line(input("\n任务> "))
                 except (EOFError, KeyboardInterrupt):
                     break
+                if not _stdout_is_tty():
+                    print()      # 管道模式无回显换行：补齐，避免后续协议行挂在提示符后
                 if not task or task.lower() in ("exit", "quit"):
                     break
                 agent.run(task, images=images)

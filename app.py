@@ -1015,9 +1015,14 @@ let lastUserEl = null;
 let streamEl = null;                             // 当前流式增量块（打字机）
 const DELTA = '@@PI-DELTA@@';
 function handleLine(l){
-  if(l.indexOf(DELTA) === 0){
+  // 引擎提示符（"任务> "）在管道模式无回显换行，协议行可能挂在它后面 → 先剥离
+  l = l.replace(/^\s*任务>\s?/, '');
+  const ti = l.indexOf('@@PI-TOOL@@');
+  const di = l.indexOf(DELTA);
+  // 哨兵不要求行首（防御性：任何前缀残留都能正确处理）
+  if(di >= 0 && (ti < 0 || di < ti)){
     let chunk = '';
-    try { chunk = JSON.parse(l.slice(DELTA.length)); } catch(e) { return; }
+    try { chunk = JSON.parse(l.slice(di + DELTA.length)); } catch(e) { return; }
     if(!streamEl){
       streamEl = document.createElement('div');
       streamEl.className = 'stream';
@@ -1027,9 +1032,9 @@ function handleLine(l){
     return;
   }
   if(streamEl){ streamEl = null; }               // 非增量行 = 本轮流式结束
-  if(l.indexOf('@@PI-TOOL@@') === 0){
+  if(ti >= 0){
     let ev = null;
-    try { ev = JSON.parse(l.slice(11)); } catch(e) { return; }
+    try { ev = JSON.parse(l.slice(ti + 12)); } catch(e) { return; }
     const det = document.createElement('details');
     det.className = 'toolcall';
     const sum = document.createElement('summary');

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import config
 import snapshot
-from agent import CodingAgent, parse_task_line
+from agent import CodingAgent, _stdout_is_tty, parse_task_line
 from redact import redact, strip_surrogates
 from tools import Toolset
 
@@ -313,6 +313,8 @@ def main():
                     task, images = parse_task_line(input("\n任务> "))
                 except (EOFError, KeyboardInterrupt):
                     break
+                if not _stdout_is_tty():
+                    print()   # 管道模式补齐提示符换行，避免协议行挂在提示符后
                 if not task or task.lower() in ("exit", "quit"):
                     break
                 team.run(task, images=images)
