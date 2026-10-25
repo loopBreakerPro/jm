@@ -546,6 +546,18 @@ class CodingAgent:
         except Exception:
             pass
 
+    def _print_tool_call(self, name: str, args) -> None:
+        """输出工具调用。终端：紧凑单行（长参数截断）；GUI 管道：结构化事件行，
+        由界面渲染成可折叠面板——长 content/old_string 不再被硬截断丢失。"""
+        full = redact(json.dumps(args, ensure_ascii=False))
+        preview = full if len(full) <= 120 else full[:117] + "..."
+        if self._stdout_is_tty():
+            print(f"  [{self.name}] {name}({preview})")
+            return
+        payload = {"agent": self.name, "tool": name, "preview": preview,
+                   "chars": len(full), "full": full[:6000]}
+        print(config.TOOL_SENTINEL + json.dumps(payload, ensure_ascii=False), flush=True)
+
     def _execute(self, call) -> str:
         name = call.function.name
         t0 = time.monotonic()
@@ -581,7 +593,7 @@ class CodingAgent:
                     journal.log_event(self.name, "tool", tool=name,
                                       ok=False, error=blocked[:120])
                     return blocked
-            print(f"  [{self.name}] {name}({redact(str(args))[:120]})")
+            self._print_tool_call(name, args)
             result = str(func(**args))
             journal.log_event(self.name, "tool", tool=name,
                               args=json.dumps(args, ensure_ascii=False)[:300],

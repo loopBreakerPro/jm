@@ -803,6 +803,18 @@ HTML = """<!DOCTYPE html>
   #input, .s-item .t, .prov .nm { user-select:text; -webkit-user-select:text; }
   #log .in { color:var(--acc); } #log .err { color:var(--warn); }
   #log .stream { color:var(--fg); }
+  #log .toolcall { margin:1px 0; }
+  #log .toolcall summary { color:var(--dim); cursor:pointer; list-style:none;
+                           font-size:12px; padding:1px 0; }
+  #log .toolcall summary::-webkit-details-marker { display:none; }
+  #log .toolcall summary::before { content:'▸ '; }
+  #log .toolcall[open] summary::before { content:'▾ '; }
+  #log .toolcall summary:hover { color:var(--acc); }
+  #log .toolcall pre { margin:4px 0 4px 14px; padding:8px 10px;
+                       background:#fff; border:1px solid var(--line);
+                       border-radius:6px; font:11.5px/1.55 Consolas,monospace;
+                       white-space:pre-wrap; word-break:break-all;
+                       max-height:320px; overflow-y:auto; }
   #log .stream::after { content:'▍'; color:var(--acc); animation:piblink 1s steps(1) infinite; }
   @keyframes piblink { 50% { opacity:0; } }
   #bar { display:flex; gap:8px; padding:10px 14px; background:var(--panel);
@@ -1015,6 +1027,22 @@ function handleLine(l){
     return;
   }
   if(streamEl){ streamEl = null; }               // 非增量行 = 本轮流式结束
+  if(l.indexOf('@@PI-TOOL@@') === 0){
+    let ev = null;
+    try { ev = JSON.parse(l.slice(11)); } catch(e) { return; }
+    const det = document.createElement('details');
+    det.className = 'toolcall';
+    const sum = document.createElement('summary');
+    sum.textContent = '[' + ev.agent + '] ' + ev.tool + '(' + ev.preview + ')';
+    det.appendChild(sum);
+    const pre = document.createElement('pre');
+    pre.textContent = ev.chars > 6000
+      ? ev.full + String.fromCharCode(10) + '…（共 ' + ev.chars + ' 字符，仅显示前 6000）'
+      : ev.full;
+    det.appendChild(pre);
+    log.appendChild(det);
+    return;
+  }
   const d = document.createElement('div');
   if(l.indexOf('> ') === 0){ d.className = 'in'; lastUserEl = d; }
   log.appendChild(d); d.textContent = l;
