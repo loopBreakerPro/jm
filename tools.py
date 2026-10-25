@@ -262,6 +262,7 @@ class Toolset:
         self.write_attempts = 0      # 写/改尝试次数（含失败：活跃度信号，防误杀修复流程）
         self.cmd_attempts = 0        # 命令执行尝试次数（含失败）
         self.read_keys = set()       # 已探索集合（读文件/搜索模式）：分析型任务的活跃信号
+        self.refusal_log = []        # 被拒绝/被拦截的操作（交接笔记要记住，别再试）
         self.changed_paths = set()   # 本次会话成功写/改的文件（防 reward-hacking 可见性）
         self.reported_changes = set()  # 已在"测试运行摘要"里报告过的文件
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
@@ -447,6 +448,10 @@ class Toolset:
         return "\n".join(parts)
 
     # ---------- 工具实现 ----------
+
+    def _note_refusal(self, text: str) -> None:
+        """记录一次拒绝/拦截（交接笔记据此提醒模型不要重试）。"""
+        self.refusal_log.append(redact(str(text))[:160])
 
     def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> str:
         """读取文本文件。offset 为起始行号（从 1 开始），limit 为最多返回的行数。"""
@@ -668,13 +673,16 @@ class Toolset:
         if _INSTALL_CMD.search(cmd) and self.role == "main":
             if not _confirm(f"⚠ 变更依赖，确认执行？[y/N] {cmd}\n> "):
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                self._note_refusal("用户拒绝了依赖变更: " + cmd[:80])
                 return "用户拒绝了该命令，未执行"
         if self._is_dangerous(cmd):
             if self.role == "worker":
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                self._note_refusal("子代理被拦截的危险命令: " + cmd[:80])
                 return "已拦截：子代理无权执行危险命令。请用安全的方式完成任务。"
             if not _confirm(f"⚠ 危险命令，确认执行？[y/N] {cmd}\n> "):
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                self._note_refusal("用户拒绝了危险命令: " + cmd[:80])
                 return "用户拒绝了该命令，未执行"
         kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
                   "encoding": "utf-8", "errors": "replace", "cwd": self.root,
@@ -797,6 +805,68 @@ class Toolset:
         return self._truncate(rel + (f"\n[共 {len(matches)} 个，仅显示前 200 个]"
                                      if len(matches) > 200 else ""))
 
+    def search_history(self, query: str, limit: int = 8) -> str:
+        """检索**历史会话记录**（含所有轮的用户原话、助手文本、工具输出）。
+
+        何时用：想不起早前讨论/否决过的方案、需要找回原始报错或用户原话时
+        （这些细节在上下文压缩后可能已不在当前对话里）。
+        只读 sessions/ 目录、结果脱敏并限量，避免灌满上下文。"""
+        rx = re.compile(query, re.IGNORECASE) if query else None
+        if rx is None:
+            raise ValueError("query 不能为空（支持正则）")
+        base = self.root / config.SESSION_DIR
+        if not base.is_dir():
+            return "没有历史会话记录"
+        hits, scanned = [], 0
+        files = sorted(base.glob("session-*.jsonl"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)[:30]
+        for f in files:
+            try:
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for idx, raw in enumerate(lines, 1):
+                scanned += 1
+                if not rx.search(raw):
+                    continue
+                snippet = self._history_snippet(raw)
+                if snippet:
+                    hits.append(f"[{f.name} 第{idx}条] {snippet}")
+                if len(hits) >= max(1, int(limit)):
+                    break
+            if len(hits) >= max(1, int(limit)):
+                break
+        if not hits:
+            return f"未找到匹配（已检索 {len(files)} 个会话文件、{scanned} 条记录）"
+        return ("[历史档案] query=" + query + "\n" + "\n".join(hits)
+                + f"\n（共 {len(files)} 个会话文件；如需更多可调整 query）")
+
+    @staticmethod
+    def _history_snippet(raw: str, width: int = 180) -> str:
+        """从会话 JSONL 行里提取可读片段（用户/助手文本、工具输出），并脱敏。"""
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            return ""
+        m = ev.get("msg") or {}
+        role = m.get("role") or ev.get("type") or "?"
+        c = m.get("content")
+        text = ""
+        if isinstance(c, str):
+            text = c
+        elif isinstance(c, list):
+            text = " ".join(p.get("text", "") for p in c
+                            if isinstance(p, dict) and p.get("type") == "text")
+        if not text and m.get("tool_calls"):
+            text = "调用工具: " + ",".join(
+                tc.get("function", {}).get("name", "?") for tc in m["tool_calls"])
+        text = " ".join(text.split())
+        if not text:
+            return ""
+        # 档案里可能有历史工具输出带出的密钥/PII → 一律脱敏后再进上下文
+        text = redact(text)
+        return f"[{role}] " + (text[:width] + "…" if len(text) > width else text)
+
     def grep(self, pattern: str, glob: str = "**/*") -> str:
         """用正则搜索文件内容，返回 文件:行号:该行内容。"""
         self.read_keys.add(f"grep:{pattern}")
@@ -866,6 +936,13 @@ class Toolset:
                 "何时不用：按文件名找用 glob_files",
                 {"pattern": {"type": "string"}, "glob": {"type": "string"}},
                 self.grep),
+            "search_history": (
+                "检索历史会话档案（历轮用户原话、助手文本、工具输出）。"
+                "何时用：想不起以前讨论/否决过什么方案、要找原始报错或用户原话"
+                "（这些细节在上下文压缩后可能已不在当前对话里）；"
+                "何时不用：查代码用 grep（本工具只搜 sessions/）",
+                {"query": {"type": "string"}, "limit": {"type": "integer"}},
+                self.search_history),
         }
         names = (["read_file", "glob_files", "grep", "repo_map"]
                  if self.role == "readonly" else list(all_tools))

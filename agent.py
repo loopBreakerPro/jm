@@ -28,6 +28,7 @@ from openai import OpenAI
 
 import config
 import hooks
+import handoff
 import journal
 import mcp
 import session
@@ -109,6 +110,9 @@ SYSTEM_PROMPT = """你是 pi 编程智能体（运行在 pi 框架中，底层�
   模仿局部风格（引号、命名、错误处理模式），保持一致；
 - 同一文件多处修改时，用一次 edit_file 的 edits[] 批量完成（原子生效），
   不要拆成多次调用；
+- 记忆纪律：做出重要决策（尤其是放弃某个方案）时，把「方案 + 否决原因」写进
+  `.pi/handoff-notes.md`；想不起早前结论或原始报错时，用 search_history 工具
+  检索历史档案，不要凭猜测重来；
 - 写代码前确认实际依赖与版本（读 requirements/pyproject/package.json/lock 文件），
   不凭记忆猜 API；不熟悉的框架先读它的源码或类型定义；
 - 区分环境错误（依赖缺失、端口占用、权限问题）和代码错误：环境错误说明情况并
@@ -180,13 +184,20 @@ class CodingAgent:
                                 "CLI 在交互终端重跑可确认信任；桌面版切换项目时会询问。")
         inject = (_project_instructions(self.toolset.root)
                   if self.trust_status == "trusted" else "")
+        handoff_note = (handoff.inject_text(self.toolset.root)
+                        if self.trust_status == "trusted" else "")
+        recent_note = (self._recent_sessions_note()
+                       if self.trust_status == "trusted" else "")
         self.messages = [{"role": "system",
-                          "content": self._system_base + project_note + inject}]
+                          "content": self._system_base + project_note
+                                     + inject + handoff_note + recent_note}]
         self._mcp_clients = self._load_mcp()
         self.session_file = None
         self._run_id = None         # 每次 run() 生成，贯穿该任务全部日志事件（Trace ID）
         self.last_turns = 0         # 上次任务实际轮数（评测轨迹数据）
         self._ptl_retried = False   # "上下文超限"自愈每任务只重试一次
+        self._task_text = ""        # 当前任务原文（交接笔记的"目标"）
+        self._handoff_extra = ""    # 模型补充的失败原因/下一步（可选文件回读）
         if config.RETENTION_DAYS > 0:
             try:
                 import journal as _j
@@ -364,7 +375,9 @@ class CodingAgent:
         会话中途的修改也能生效（字符串不变则不动，不影响上下文缓存）。"""
         inject = (_project_instructions(self.toolset.root)
                   if self.trust_status == "trusted" else "")
-        new = self._system_base + inject
+        handoff_note = (handoff.inject_text(self.toolset.root)
+                        if self.trust_status == "trusted" else "")
+        new = self._system_base + inject + handoff_note
         if self.messages and self.messages[0].get("role") == "system" \
                 and self.messages[0]["content"] != new:
             self.messages[0]["content"] = new
@@ -399,6 +412,8 @@ class CodingAgent:
         self._run_id = uuid.uuid4().hex[:8]
         changes_at_start = self.toolset.file_changes
         task = strip_surrogates(task)   # 输入兜底消毒：坏字符不进历史、不发往 API
+        self._task_text = task
+        self._handoff_extra = self._read_extra_notes()
         imgs, notes = self._sanitize_images(images or [])
         if notes:
             task = task + "\n\n[系统注：" + "；".join(notes) + "]"
@@ -423,6 +438,10 @@ class CodingAgent:
             if reason:
                 stop_reason = reason
                 break
+            # 压缩前先写一份规则交接草稿：此刻细节尚在，兜底保住"目标/已改动/被拒绝"
+            if last_prompt_tokens and (last_prompt_tokens
+                                       > config.CONTEXT_TOKENS * 0.75):
+                self._write_handoff(task)
             # 上一轮工具组已闭合、本次模型调用之前，做一次压缩检查
             # （实测 token + 实测增长率优先，无数据时退回字符水位预热）
             self.messages, _ = maybe_compact(
@@ -461,6 +480,7 @@ class CodingAgent:
                             if not msg.tool_calls:
                                 self.last_turns = turn + 1
                                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
+                                self._write_handoff(self._task_text)
                                 if not getattr(resp, "pi_streamed", False):
                                     print(f"\n[{self.name}] {msg.content}")
                                 else:
@@ -506,6 +526,7 @@ class CodingAgent:
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
                 self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
+                self._write_handoff(self._task_text)
                 if not getattr(resp, "pi_streamed", False):
                     print(f"\n[{self.name}] {msg.content}")
                 else:
@@ -575,6 +596,67 @@ class CodingAgent:
             _P(config.LOG_DIR).mkdir(parents=True, exist_ok=True)
             (_P(config.LOG_DIR) / "api-crash-dump.txt").write_text(
                 "\n".join(dump), encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    def _recent_sessions_note(self, n: int = 5) -> str:
+        """列最近几个历史会话的首条任务（帮模型知道自己"之前跑到哪"）。"""
+        try:
+            base = Path(self.toolset.root) / config.SESSION_DIR
+            if not base.is_dir():
+                return ""
+            files = sorted(base.glob("session-*.jsonl"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)[:n]
+            titles = []
+            for f in files:
+                for line in f.read_text(encoding="utf-8", errors="replace").splitlines()[:80]:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    m = ev.get("msg") or {}
+                    if m.get("role") == "user" and isinstance(m.get("content"), str):
+                        first = " ".join(m["content"].split())[:60]
+                        if first:
+                            titles.append(first)
+                        break
+            if not titles:
+                return ""
+            NL = chr(10)
+            return (NL + NL + "# 最近的会话（仅供参考，细节可用 search_history 检索）"
+                    + NL + NL.join(f"- {t}" for t in titles))
+        except Exception:
+            return ""
+
+    def _read_extra_notes(self) -> str:
+        """模型写在 .pi/handoff-notes.md 的语义补充（失败原因/下一步），可选。"""
+        try:
+            root = getattr(self.toolset, "root", None)
+            if root is None:
+                return ""
+            p = Path(root) / ".pi" / "handoff-notes.md"
+            return p.read_text(encoding="utf-8")[:1500] if p.exists() else ""
+        except Exception:
+            return ""
+
+    def _write_handoff(self, task: str = "") -> None:
+        """写交接笔记：规则兜底（目标/已改动/被拒绝/最后结论）+ 模型补充（若有）。
+
+        纯规则、不调模型；失败静默（笔记是增强，不能影响主流程）。"""
+        try:
+            last = ""
+            for m in reversed(self.messages):
+                if m.get("role") == "assistant" and isinstance(m.get("content"), str)                         and m["content"].strip():
+                    last = m["content"]
+                    break
+            content = handoff.draft_from_state(
+                self.toolset.root,
+                goal=task or (self._task_text or ""),
+                changes=self.toolset.changed_paths,
+                refusals=sorted(getattr(self.toolset, "refusal_log", []) or []),
+                last_summary=last,
+                extra_notes=self._handoff_extra)
+            handoff.write(self.toolset.root, content)
         except Exception:
             pass
 

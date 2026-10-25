@@ -126,6 +126,19 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 `rm -rf`、`git reset --hard` 等危险命令会先请求人工确认（子代理则是直接拦截）；
 所有工具输出截断（默认 8000 字符），避免撑爆上下文。
 
+## 三层记忆（对齐 Codex 的「交接班」范式）
+
+有损压缩会丢掉关键决策（"方案B 为什么被否决"）；因此记忆分三层：
+
+| 层 | 实现 | 说明 |
+|---|---|---|
+| **当前工作台** | messages + 自适应压缩 | 窗口内滚动，最近 N 轮完整保留 |
+| **交接笔记** | `.pi/handoff.md` | 目标 / 已改动文件 / **被拒绝的操作（别再试）** / 最近结论 / 模型补充（`.pi/handoff-notes.md`）。任务结束时与压缩前**由引擎规则生成**（不额外花 token），新会话自动注入（≤2000 字符） |
+| **可搜索档案** | `search_history` 工具 + `sessions/*.jsonl` | 模型可用正则检索历轮原话/报错/工具输出；只读 `sessions/`、结果脱敏、限量 8 条；想不起早前结论时**查回原文**而不是凭猜测重来 |
+
+注入策略：仅当项目已信任（与 AGENTS.md 同级防护，防止恶意仓库写笔记影响行为）。
+`.pi/` 建议加入项目 .gitignore（属运行态，不宜入库）。
+
 ## 容器沙箱（Docker，从根上隔离宿主机）
 
 把**引擎本身**放进一次性容器运行。防护从"给 AI 立规矩"升级为"物理隔离"：
@@ -146,7 +159,8 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 
 ```bash
 # 1. 需要 Docker Desktop 已启动；CLI 不在 PATH 时可指定
-set DOCKER_BIN=D:\Docker\Desktopesourcesin\docker.exe
+set DOCKER_BIN=D:\Docker\Desktop
+esourcesin\docker.exe
 
 # 2. 首次构建引擎镜像（约 1-2 分钟）
 python agent.py --build-image
