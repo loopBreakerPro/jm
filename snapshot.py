@@ -2,9 +2,11 @@
 
 快照保存 base64 原始字节，恢复时原样写回（完整保留 CRLF/BOM/编码）。
 新建文件的快照 content 为 null，撤销即删除该文件。目录最多保留最近 100 份。
+支持目录级备份（shell 删除前）：整树复制到 snapshots/_dirs/，恢复时先清后还原。
 """
 import base64
 import json
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -33,6 +35,26 @@ def save(root, rel_path: str, old_bytes):
     return name
 
 
+def save_dir(root, rel_path: str):
+    """shell 删除目录前的整树备份（先备份后删除）。返回快照文件名。"""
+    if not config.SNAPSHOT_ENABLE:
+        return None
+    src = Path(root) / rel_path
+    if not src.is_dir():
+        return None
+    did = f"dir-{time.time_ns():019d}-{uuid.uuid4().hex[:4]}"
+    dst = _dir(root) / "_dirs" / did / src.name
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+    rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "path": rel_path,
+           "kind": "dir", "store": f"_dirs/{did}/{src.name}"}
+    name = f"{time.time_ns():019d}-{uuid.uuid4().hex[:4]}.json"
+    (_dir(root) / name).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    for f in sorted(_dir(root).glob("*.json"))[:-100]:
+        f.unlink()
+    return name
+
+
 def restore(root, n: int = 1):
     """撤销最近 n 次工具写/改（LIFO），返回描述列表。"""
     files = sorted(_dir(root).glob("*.json"))
@@ -40,6 +62,18 @@ def restore(root, n: int = 1):
     for f in files[-n:][::-1]:
         rec = json.loads(f.read_text(encoding="utf-8"))
         p = Path(root) / rec["path"]
+        if rec.get("kind") == "dir":
+            store = _dir(root) / rec["store"]
+            if p.exists():
+                shutil.rmtree(p)
+            if store.is_dir():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(store, p)
+                out.append(f"已还原目录 {rec['path']}（回到 {rec['time']} 之前）")
+            else:
+                out.append(f"跳过 {rec['path']}（备份存储缺失）")
+            f.unlink()
+            continue
         if rec["content"] is None:
             if p.exists():
                 p.unlink()

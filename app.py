@@ -582,6 +582,31 @@ class Api:
         key = self.create_session("agent", "ask")
         return {"ok": True, "key": key}
 
+    def run_changes(self):
+        """GUI「改动」面板：最近的文件改动（含 diff 摘要），供人工复核
+        ——防 reward-hacking 的可见性入口（配合测试运行摘要警示）。"""
+        f = Path(config.LOG_DIR) / "steps.jsonl"
+        out = []
+        if f.exists():
+            for line in f.read_text(encoding="utf-8").splitlines()[-500:]:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("kind") == "edit" and rec.get("path"):
+                    out.append({"path": rec["path"], "agent": rec.get("agent", ""),
+                                "diff": (rec.get("diff") or "")[:800]})
+        return out[-50:]
+
+    def run_changes_summary(self):
+        """按文件聚合的改动清单（面板首屏）。"""
+        seen, order = {}, []
+        for e in self.run_changes():
+            if e["path"] not in seen:
+                seen[e["path"]] = e
+                order.append(e["path"])
+        return [{"path": p, "agent": seen[p]["agent"]} for p in order]
+
     # ---- 版本与更新 ----
     def version(self):
         return config.VERSION
@@ -736,6 +761,17 @@ HTML = """<!DOCTYPE html>
   #form input:focus { outline:none; border-color:var(--acc); }
   #form .row { display:flex; gap:8px; margin-top:12px; justify-content:flex-end; }
   #form .err { color:#cf222e; font-size:12px; margin-top:6px; display:none; }
+  #chgs { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
+          z-index:50; align-items:center; justify-content:center; }
+  #chgs .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+                width:620px; max-height:80vh; overflow-y:auto; padding:16px 18px; }
+  .chg { border:1px solid var(--line); border-radius:8px; padding:8px 10px;
+         margin-bottom:8px; font-size:12px; }
+  .chg .ph { display:flex; justify-content:space-between; color:var(--fg); }
+  .chg .ph small { color:var(--dim); }
+  .chg pre { margin:6px 0 0; background:var(--bg); padding:6px 8px; border-radius:6px;
+             font:11px/1.5 Consolas,monospace; white-space:pre-wrap; word-break:break-all;
+             max-height:160px; overflow-y:auto; }
 </style></head><body>
 <header>
   <b>pi · 编码智能体</b><span class="v" id="ver"></span>
@@ -776,12 +812,23 @@ HTML = """<!DOCTYPE html>
         <option value="yolo">完全权限</option>
       </select>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
+      <button onclick="showChanges()" title="查看文件改动（人工复核）">改动</button>
       <button onclick="copyLog()" title="复制全部输出">复制</button>
       <button onclick="document.getElementById('imgfile').click()" title="附加图片（≤4MB，最多4张）">📷</button>
       <input type="file" id="imgfile" accept="image/*" multiple style="display:none">
       <button onclick="stopAll()">停止</button>
       <button onclick="send()">发送</button>
     </div>
+  </div>
+</div>
+<div id="chgs">
+  <div class="card">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <h3>工作区内修改（人工复核）</h3>
+      <button onclick="document.getElementById('chgs').style.display='none'">✕</button>
+    </div>
+    <div class="hint">列出手动复核所需的最近改动。回滚用 <b>python agent.py --undo</b>。</div>
+    <div id="chglist"></div>
   </div>
 </div>
 <div id="modal">
@@ -1092,6 +1139,22 @@ async function saveProv(){
     return;
   }
   hideForm(); renderProvs();
+}
+async function showChanges(){
+  const list = await pywebview.api.run_changes();
+  const box = document.getElementById('chglist'); box.innerHTML = '';
+  if(!list.length){
+    box.innerHTML = '<div class="hint">还没有文件改动记录。</div>';
+  }
+  for(const e of list){
+    const d = document.createElement('div'); d.className = 'chg';
+    d.innerHTML = '<div class="ph"><b></b><small></small></div><pre></pre>';
+    d.querySelector('b').textContent = e.path;
+    d.querySelector('small').textContent = e.agent;
+    d.querySelector('pre').textContent = e.diff || '（无 diff）';
+    box.appendChild(d);
+  }
+  document.getElementById('chgs').style.display = 'flex';
 }
 async function checkUpdate(){
   const r = await pywebview.api.check_update();

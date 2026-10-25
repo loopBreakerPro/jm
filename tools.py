@@ -49,13 +49,25 @@ DANGEROUS_CMD = re.compile(
     r"|\.ssh[/\\]|id_rsa|authorized_keys"              # 动 SSH 密钥
     r"|>\s*\.git[/\\]"                                  # 重定向写 .git 内部
     r"|(?<![\w.\-])(type|cat|more|less)\s+\.env(?![\w.\-])"   # shell 读凭据文件
-    r"|>\s*\.env(?![\w.\-])",                           # shell 写凭据文件
+    r"|>\s*\.env(?![\w.\-])"                            # shell 写凭据文件
+    r"|docker\s+(rm|rmi|volume\s+rm|volume\s+prune|container\s+prune|system\s+prune|network\s+rm)\b"
+    r"|docker\s+(exec|run)\b[^&|]*\b(DROP\s+(DATABASE|TABLE)|TRUNCATE|DELETE\s+FROM|UPDATE\s+\S+\s+SET)\b"
+    r"|\b(mysql|psql|sqlcmd|redis-cli)\b[^&|]*\b(DROP\s+(DATABASE|TABLE)|TRUNCATE|FLUSHALL|FLUSHDB)\b",
     re.IGNORECASE,
 )
 
 # 独立出现的环境变量导出命令（dump 全部环境变量，可能带出密钥）。
 # 锚定行首：避免误伤 "python -m venv env" 这类以 env 结尾的正常命令
 _ENV_DUMP = re.compile(r"(?i)^\s*(set|env|printenv)\s*$")
+
+# shell 删除命令（del/rd/rm/Remove-Item）：目标先整树备份，实现"先备份后删除"
+_DELETE_RE = re.compile(
+    r"(?i)(?:^|[\s&|])(?:del|erase|rm|rd|rmdir|remove-item)\s+([^&|]+)")
+
+# 测试运行命令（触发改动摘要与 reward-hacking 检查）
+_TEST_RUN_RE = re.compile(
+    r"(?i)\b(pytest|unittest|python\s+-m\s+unittest|python\s+-m\s+pytest|npm\s+(run\s+)?test|"
+    r"cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b")
 
 # 依赖变更（main 角色需确认；worker 在自己目录内装依赖是常规操作）
 _INSTALL_CMD = re.compile(
@@ -249,6 +261,8 @@ class Toolset:
         self.successful_cmds = 0     # exit_code=0 的命令次数
         self.write_attempts = 0      # 写/改尝试次数（含失败：活跃度信号，防误杀修复流程）
         self.cmd_attempts = 0        # 命令执行尝试次数（含失败）
+        self.changed_paths = set()   # 本次会话成功写/改的文件（防 reward-hacking 可见性）
+        self.reported_changes = set()  # 已在"测试运行摘要"里报告过的文件
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}              # path -> st_mtime_ns，外部修改检测
         self._extra_ignores = self._load_gitignore()
@@ -406,6 +420,31 @@ class Toolset:
             old.splitlines(), new.splitlines(), lineterm="", n=1))[:40])
         journal.log_event(self.name, "edit", path=path.name, diff=diff)
 
+    def _note_change(self, p: Path):
+        """记录成功改动（相对路径），供 reward-hacking 可见性检查。"""
+        try:
+            self.changed_paths.add(p.resolve().relative_to(self.root).as_posix())
+        except ValueError:
+            pass
+
+    def _test_run_summary(self, cmd: str, result: str) -> str:
+        """跑测试命令后输出改动摘要；若新增改动全是测试文件而源码未动 →
+        大字警示（reward-hacking 防线二：可见性）。"""
+        if not (_TEST_RUN_RE.search(cmd) and self.changed_paths):
+            return ""
+        new = self.changed_paths - self.reported_changes
+        if not new:
+            return ""
+        self.reported_changes |= new
+        src = sorted(p for p in new if not _TEST_FILE.search(p))
+        tests = sorted(p for p in new if _TEST_FILE.search(p))
+        parts = [f"[改动摘要] 本次测试运行前共修改 {len(new)} 个文件: "
+                 + ("、".join(src + tests) if (src or tests) else "无")]
+        if tests and not src:
+            parts.append("⚠ 疑似 reward hacking：仅有测试文件被修改而源码未动——"
+                         "请人工复核测试改动（必要时 --undo 回滚）")
+        return "\n".join(parts)
+
     # ---------- 工具实现 ----------
 
     def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> str:
@@ -462,6 +501,7 @@ class Toolset:
         self._write_text_meta(p, content, bom, crlf)
         self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1
+        self._note_change(p)
         self._log_edit(p, old_bytes.decode("utf-8", "replace") if old_bytes else "", content)
         note = ""
         hits = scan_secrets(content)
@@ -556,6 +596,7 @@ class Toolset:
             self._write_text_meta(p, candidate, bom, crlf)
             self._seen[p] = p.stat().st_mtime_ns
             self.file_changes += 1
+            self._note_change(p)
             self._log_edit(p, text, candidate)
             note = ""
             hits = scan_secrets("\n".join(n for _, n, _ in norm_edits))
@@ -563,6 +604,33 @@ class Toolset:
                 note = (f"\n⚠ 新增内容疑似包含敏感信息"
                         f"（{','.join(sorted(set(hits)))}），请确认是否必要")
             return f"已在 {p} 替换 {len(matches)} 处（单次原子写入）{note}"
+
+    @staticmethod
+    def _delete_targets(cmd: str):
+        """从删除命令中提取界内目标（剥离引号与 /s /q /f -r 等开关）。"""
+        targets = []
+        for m in _DELETE_RE.finditer(cmd):
+            for tok in m.group(1).split():
+                tok = tok.strip('"')
+                if not tok or tok.startswith(("/", "-")) or tok.upper() in _DEVICE_NAMES:
+                    continue
+                targets.append(tok)
+        return targets
+
+    def _backup_delete_targets(self, cmd: str):
+        """删除类命令：先备份根目录内的既有目标（文件或整目录），实现
+        「没成功之前先备份，随时可 --undo 回滚」。越界目标不快照
+        （由危险清单与人工确认把守）。"""
+        for t in self._delete_targets(cmd):
+            tp = Path(t)
+            tp = (self.root / tp).resolve() if not tp.is_absolute() else tp.resolve()
+            if tp == self.root or self.root not in tp.parents:
+                continue
+            rel = tp.relative_to(self.root).as_posix()
+            if tp.is_dir():
+                snapshot.save_dir(self.root, rel)
+            elif tp.is_file():
+                snapshot.save(self.root, rel, tp.read_bytes())
 
     def _guard_redirects(self, cmd: str):
         """shell 重定向目标：写出根目录的拒绝；界内目标执行前先快照（含新建，
@@ -590,6 +658,7 @@ class Toolset:
         if guard:
             journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
             return guard
+        self._backup_delete_targets(cmd)      # 先备份后删除（文件/整目录，可 --undo）
         guard = self._guard_redirects(cmd)
         if guard:
             journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
@@ -662,6 +731,8 @@ class Toolset:
             self.successful_cmds += 1
         out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
         result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
+        if _TEST_RUN_RE.search(cmd):
+            result += self._test_run_summary(cmd, result)   # 改动摘要 + reward-hacking 警示
         fake_ok = bool(p.returncode == 0 and _FAKE_OK.search(out_full))
         if fake_ok:
             result += ("\n⚠ 疑似假成功：退出码为 0，但输出含错误特征"
