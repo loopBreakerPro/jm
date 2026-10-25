@@ -158,24 +158,45 @@ class Api:
     def version(self):
         return config.VERSION
 
-    def check_update(self):
+    @staticmethod
+    def _github_token():
+        """私有仓库需要凭据：从本机 git 凭据管理器取（禁用交互，防弹窗）。"""
         try:
-            import urllib.request
-            req = urllib.request.Request(
-                "https://api.github.com/repos/zzq-p/jm/releases/latest",
-                headers={"User-Agent": "pi", "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=10) as r:
-                rel = json.load(r)
-            tag = (rel.get("tag_name") or "").lstrip("v")
-            if not tag:
-                return {"status": "none", "msg": "尚无发布版本（首个 Release 待发布）"}
-            if tag == config.VERSION:
-                return {"status": "latest", "msg": f"已是最新版本 v{config.VERSION}"}
-            return {"status": "update",
-                    "msg": f"发现新版本 v{tag}（当前 v{config.VERSION}）",
-                    "url": rel.get("html_url", "")}
-        except Exception as e:
-            return {"status": "error", "msg": f"检查更新失败: {type(e).__name__}"}
+            env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+            out = subprocess.run(["git", "credential", "fill"],
+                                 input="protocol=https\nhost=github.com\n",
+                                 capture_output=True, text=True, timeout=10, env=env)
+            for line in out.stdout.splitlines():
+                if line.startswith("password="):
+                    return line.split("=", 1)[1]
+        except Exception:
+            pass
+        return None
+
+    def check_update(self):
+        import urllib.request
+        url = "https://api.github.com/repos/zzq-p/jm/releases/latest"
+        for token in (None, self._github_token()):     # 匿名 → 本机凭据（私有仓库）
+            try:
+                headers = {"User-Agent": "pi", "Accept": "application/vnd.github+json"}
+                if token:
+                    headers["Authorization"] = f"token {token}"
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    rel = json.load(r)
+                tag = (rel.get("tag_name") or "").lstrip("v")
+                if not tag:
+                    return {"status": "none", "msg": "尚无发布版本（首个 Release 待发布）"}
+                if tag == config.VERSION:
+                    return {"status": "latest", "msg": f"已是最新版本 v{config.VERSION}"}
+                return {"status": "update",
+                        "msg": f"发现新版本 v{tag}（当前 v{config.VERSION}）",
+                        "url": rel.get("html_url", "")}
+            except Exception as e:
+                last = f"{type(e).__name__}: {getattr(e, 'code', '')}".strip(": ")
+                continue
+        return {"status": "error",
+                "msg": f"检查更新失败（{last}）；私有仓库需本机已登录 GitHub"}
 
 
 HTML = """<!DOCTYPE html>
