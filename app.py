@@ -145,11 +145,21 @@ class Api:
 
     def pick_folder(self):
         import webview
-        paths = webview.create_file_dialog(webview.FOLDER_DIALOG)
-        if paths:
+        try:
+            # 用窗口实例方法（挂父句柄）：模块级调用创建的对话框无属主，
+            # 在 Windows 上会弹到主窗口后面，看起来就是"点了没反应"
+            win = webview.windows[0] if webview.windows else None
+            if win is not None:
+                paths = win.create_file_dialog(webview.FOLDER_DIALOG)
+            else:
+                paths = webview.create_file_dialog(webview.FOLDER_DIALOG)
+            if not paths:
+                return {"path": "", "error": ""}          # 用户取消，正常
             self.workdir = Path(paths[0])
-            self._registry_add(str(self.workdir))   # 记住项目，侧栏可来回切换
-        return str(self.workdir)
+            self._registry_add(str(self.workdir))         # 记住项目，侧栏可来回切换
+            return {"path": str(self.workdir), "error": ""}
+        except Exception as e:
+            return {"path": "", "error": f"{type(e).__name__}: {e}"}
 
     # ---- 工作区注册表（多项目，持久化在 exe 旁）----
     def _registry_file(self):
@@ -444,11 +454,13 @@ async function send(){ const t = document.getElementById('input');
   await pywebview.api.send(text); t.value=''; tick(); }
 async function answer(c){ await pywebview.api.send(c); }
 async function pick(){
-  const p = await pywebview.api.pick_folder();
-  document.getElementById('folder').textContent = p;
-  document.getElementById('folder').title = p;
-  add(['[已打开项目] ' + p]);
-  selected = p; expanded.add(p);
+  const r = await pywebview.api.pick_folder();
+  if(r.error){ add(['[打开项目失败] ' + r.error]); return; }
+  if(!r.path) return;                       // 用户取消
+  document.getElementById('folder').textContent = r.path;
+  document.getElementById('folder').title = r.path;
+  add(['[已打开项目] ' + r.path]);
+  selected = r.path; expanded.add(r.path);
   refreshProjects();
 }
 async function selectProject(p){
@@ -520,7 +532,6 @@ async function refreshProjects(){
       }
       if(!ss.length){
         const it = document.createElement('div'); it.className='s-item';
-        it.children? 0 : 0;
         it.innerHTML = '<span class="t" style="color:var(--dim)">尚无会话——发送第一条任务吧</span>';
         box.appendChild(it);
       }
