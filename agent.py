@@ -21,6 +21,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import openai
 from openai import OpenAI
@@ -250,14 +251,22 @@ class CodingAgent:
             session.append_event(self.session_file, {"type": "msg", "msg": msg})
 
     def _chat(self):
-        """带指数退避的模型调用：429/网络抖动重试，重试耗尽才抛出。"""
+        """带指数退避的模型调用：429/网络抖动重试，重试耗尽才抛出。
+        默认流式：增量文本经 @@PI-DELTA@@ 协议行实时输出（GUI 打字机渲染、
+        终端直接打印），返回与非流式形态一致（choices[0].message / usage）。"""
         delay, last = 1.0, None
         for attempt in range(config.API_RETRIES):
             try:
-                return self.client.chat.completions.create(
+                if not config.STREAM:
+                    return self.client.chat.completions.create(
+                        model=self.model, messages=self.messages,
+                        tools=self.schemas,
+                    )
+                return self._consume_stream(self.client.chat.completions.create(
                     model=self.model, messages=self.messages,
-                    tools=self.schemas,
-                )
+                    tools=self.schemas, stream=True,
+                    stream_options={"include_usage": True},
+                ))
             except _RETRYABLE as e:
                 last = e
                 if attempt < config.API_RETRIES - 1:
@@ -266,6 +275,40 @@ class CodingAgent:
                     time.sleep(delay)
                     delay = min(delay * 2, 30)
         raise last
+
+    def _consume_stream(self, stream):
+        """消费流式响应：增量文本实时推送（哨兵协议行），工具调用增量按
+        index 聚合；返回与非流式一致的 resp 形态（pi_streamed 标记已流式）。"""
+        content, tool_calls, usage = "", {}, None
+        for chunk in stream:
+            u = getattr(chunk, "usage", None)
+            if u:
+                usage = u
+            for ch in (getattr(chunk, "choices", None) or []):
+                d = getattr(ch, "delta", None)
+                if d is None:
+                    continue
+                piece = getattr(d, "content", None)
+                if piece:
+                    content += piece
+                    print(config.DELTA_SENTINEL + json.dumps(piece), flush=True)
+                for tcd in (getattr(d, "tool_calls", None) or []):
+                    slot = tool_calls.setdefault(getattr(tcd, "index", 0),
+                                                 {"id": None, "name": "", "args": ""})
+                    if getattr(tcd, "id", None):
+                        slot["id"] = tcd.id
+                    fn = getattr(tcd, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            slot["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            slot["args"] += fn.arguments
+        calls = [SimpleNamespace(id=v["id"], function=SimpleNamespace(
+                    name=v["name"], arguments=v["args"]))
+                 for _, v in sorted(tool_calls.items())]
+        message = SimpleNamespace(content=content, tool_calls=calls or None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)],
+                               usage=usage, pi_streamed=True)
 
     def _refresh_system_prompt(self):
         """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
@@ -368,7 +411,10 @@ class CodingAgent:
                             if not msg.tool_calls:
                                 self.last_turns = turn + 1
                                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
-                                print(f"\n[{self.name}] {msg.content}")
+                                if not getattr(resp, "pi_streamed", False):
+                                    print(f"\n[{self.name}] {msg.content}")
+                                else:
+                                    print()   # 流式已实时显示，换行收尾即可
                                 return msg.content
                             for call in msg.tool_calls:
                                 output = self._execute(call)
@@ -410,7 +456,10 @@ class CodingAgent:
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
                 self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
-                print(f"\n[{self.name}] {msg.content}")
+                if not getattr(resp, "pi_streamed", False):
+                    print(f"\n[{self.name}] {msg.content}")
+                else:
+                    print()                 # 流式已实时显示，换行收尾即可
                 return msg.content
             for call in msg.tool_calls:
                 output = self._execute(call)

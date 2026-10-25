@@ -749,6 +749,9 @@ HTML = """<!DOCTYPE html>
          user-select:text; -webkit-user-select:text; cursor:text; }
   #input, .s-item .t, .prov .nm { user-select:text; -webkit-user-select:text; }
   #log .in { color:var(--acc); } #log .err { color:var(--warn); }
+  #log .stream { color:var(--fg); }
+  #log .stream::after { content:'▍'; color:var(--acc); animation:piblink 1s steps(1) infinite; }
+  @keyframes piblink { 50% { opacity:0; } }
   #bar { display:flex; gap:8px; padding:10px 14px; background:var(--panel);
          border-top:1px solid var(--line); align-items:center; }
   #status { font-size:12px; color:var(--dim); min-width:70px; }
@@ -932,13 +935,28 @@ function jumpToLast(){
   refreshJump();
 }
 let lastUserEl = null;
+let streamEl = null;                             // 当前流式增量块（打字机）
+const DELTA = '@@PI-DELTA@@';
+function handleLine(l){
+  if(l.indexOf(DELTA) === 0){
+    let chunk = '';
+    try { chunk = JSON.parse(l.slice(DELTA.length)); } catch(e) { return; }
+    if(!streamEl){
+      streamEl = document.createElement('div');
+      streamEl.className = 'stream';
+      log.appendChild(streamEl);
+    }
+    streamEl.textContent += chunk;
+    return;
+  }
+  if(streamEl){ streamEl = null; }               // 非增量行 = 本轮流式结束
+  const d = document.createElement('div');
+  if(l.indexOf('> ') === 0){ d.className = 'in'; lastUserEl = d; }
+  log.appendChild(d); d.textContent = l;
+}
 function add(lines){
   if(!lines.length) return;
-  for(const l of lines){
-    const d = document.createElement('div');
-    if(l.indexOf('> ') === 0){ d.className = 'in'; lastUserEl = d; }
-    log.appendChild(d); d.textContent = l;
-  }
+  for(const l of lines) handleLine(l);
   if(stick) log.scrollTop = log.scrollHeight;
 }
 function setStatus(r){
@@ -982,7 +1000,7 @@ async function send(){
   const t = document.getElementById('input');
   const text = t.value.trim();
   if(!text && !pendingImages.length) return;
-  stick = true;
+  stick = true; streamEl = null;
   if(!awaiting){ await pywebview.api.ensure(); }
   const imgs = pendingImages.slice();
   pendingImages = []; renderImgs();
@@ -1026,7 +1044,7 @@ async function removeProject(p, ev){
   refreshProjects();
 }
 async function loadSess(file){
-  log.innerHTML = ''; lastUserEl = null; stick = true;
+  log.innerHTML = ''; lastUserEl = null; streamEl = null; stick = true;
   const r = await pywebview.api.load_session(file);
   if(r.ok){ add(r.lines || []); }
   add([r.ok ? '[已载入会话（分叉副本，原会话不动）]' : '[载入失败] ' + r.msg]);
@@ -1057,7 +1075,7 @@ async function refreshActive(){
       (s.readonly ? '仅可查看' : s.approval==='yolo' ? '完全权限' : '工作区内修改');
     d.onclick = async function(){
       const r = await pywebview.api.switch_session(s.key);
-      log.innerHTML = ''; lastUserEl = null; stick = true;
+      log.innerHTML = ''; lastUserEl = null; streamEl = null; stick = true;
       add(r.lines || []);                          // 渲染该会话全部可见历史
       add(['[已切换会话] ' + s.title]);
       refreshJump();
@@ -1181,8 +1199,7 @@ async function reviewChanges(){
   } else {
     add(['[审查结论] ' + r.verdict + ' —— 建议阅读审查报告并要求修复，必要时 --undo 回滚。']);
   }
-  if(r.text) add(r.text.split('
-'));
+  if(r.text) add(r.text.split(String.fromCharCode(10)));
   if(r.file) add(['[审查报告] ' + r.file]);
 }
 async function showChanges(){

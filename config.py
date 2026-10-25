@@ -17,6 +17,11 @@ TRUST_ENABLE = os.environ.get("TRUST_ENABLE", "1") != "0"
 # 仍受路径沙箱/网络开关约束；子代理不继承 yolo）
 APPROVAL_MODE = os.environ.get("APPROVAL_MODE", "ask")
 
+# 流式输出：模型回复增量实时显示（打字机效果，引擎经 @@PI-DELTA@@ 协议行
+# 推送增量，GUI 打字机渲染、终端直接打印）。设 0 恢复一次性返回
+STREAM = os.environ.get("STREAM", "1") != "0"
+DELTA_SENTINEL = "@@PI-DELTA@@"
+
 # 用户钩子（hooks.json）与权限规则（permissions.json），均放 pi 安装目录；
 # 文件不存在时零开销。设 0 关闭对应层（内建防护不受影响）
 HOOKS_ENABLE = os.environ.get("HOOKS_ENABLE", "1") != "0"
