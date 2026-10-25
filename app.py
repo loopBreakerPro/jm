@@ -704,6 +704,39 @@ HTML = """<!DOCTYPE html>
     </div>
   </div>
 </div>
+<div id="modal">
+  <div class="card">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <h3>设置 · 模型提供商</h3>
+      <button onclick="closeSettings()" title="关闭" style="font-size:15px; padding:2px 10px;">✕</button>
+    </div>
+    <div class="hint">填入各提供商的 BASE_URL / API_KEY / 模型即可使用；点亮「使用中」的提供商对<b>新启动的会话</b>生效（运行中的会话不受影响）。配置保存在本程序同目录的 settings.json。</div>
+    <div id="provs"></div>
+    <button style="width:100%; border-style:dashed;" onclick="showForm(-1)">＋ 添加模型提供商</button>
+    <div id="form">
+      <input type="hidden" id="f_index">
+      <label>名称（自定义，如 DeepSeek / GLM / 千问）</label>
+      <input id="f_name" placeholder="DeepSeek">
+      <label>BASE_URL</label>
+      <input id="f_url" placeholder="https://api.deepseek.com">
+      <label>API_KEY</label>
+      <input id="f_key" type="password" placeholder="sk-...">
+      <label>模型（可点「获取模型」下拉选择，也可手动输入）</label>
+      <div style="display:flex; gap:6px;">
+        <input id="f_model" list="f_models_list" placeholder="deepseek-chat" style="flex:1;">
+        <button onclick="fetchModels()" style="flex:none;">获取模型</button>
+      </div>
+      <datalist id="f_models_list"></datalist>
+      <label>规划模型（可选，总代理/规划用，如 deepseek-reasoner）</label>
+      <input id="f_planner" placeholder="留空则与模型一致">
+      <div class="err" id="f_err"></div>
+      <div class="row">
+        <button onclick="hideForm()">取消</button>
+        <button style="border-color:var(--acc); color:var(--acc);" onclick="saveProv()">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
 <script>
 window.__jsErrors = [];
 window.onerror = function(msg, src, line){
@@ -841,6 +874,19 @@ async function openSettings(){
   document.getElementById('modal').style.display = 'flex';
   await renderProvs();
 }
+function closeSettings(){
+  document.getElementById('modal').style.display = 'none';
+  hideForm();
+}
+const _modal = document.getElementById('modal');
+if(_modal) _modal.addEventListener('click', function(e){
+  if(e.target === this) closeSettings();          // 只在点到遮罩本身时关闭
+});
+document.addEventListener('keydown', function(e){
+  if(e.key === 'Escape' && document.getElementById('modal').style.display === 'flex'){
+    closeSettings();
+  }
+});
 function hideForm(){
   document.getElementById('form').style.display = 'none';
   document.getElementById('f_err').style.display = 'none';
@@ -1008,36 +1054,7 @@ window.addEventListener('pywebviewready', async function(){
 });
 
 </script>
-<div id="modal">
-  <div class="card">
-    <h3>设置 · 模型提供商</h3>
-    <div class="hint">填入各提供商的 BASE_URL / API_KEY / 模型即可使用；点亮「使用中」的提供商对<b>新启动的会话</b>生效（运行中的会话不受影响）。配置保存在本程序同目录的 settings.json。</div>
-    <div id="provs"></div>
-    <button style="width:100%; border-style:dashed;" onclick="showForm(-1)">＋ 添加模型提供商</button>
-    <div id="form">
-      <input type="hidden" id="f_index">
-      <label>名称（自定义，如 DeepSeek / GLM / 千问）</label>
-      <input id="f_name" placeholder="DeepSeek">
-      <label>BASE_URL</label>
-      <input id="f_url" placeholder="https://api.deepseek.com">
-      <label>API_KEY</label>
-      <input id="f_key" type="password" placeholder="sk-...">
-      <label>模型（可点「获取模型」下拉选择，也可手动输入）</label>
-      <div style="display:flex; gap:6px;">
-        <input id="f_model" list="f_models_list" placeholder="deepseek-chat" style="flex:1;">
-        <button onclick="fetchModels()" style="flex:none;">获取模型</button>
-      </div>
-      <datalist id="f_models_list"></datalist>
-      <label>规划模型（可选，总代理/规划用，如 deepseek-reasoner）</label>
-      <input id="f_planner" placeholder="留空则与模型一致">
-      <div class="err" id="f_err"></div>
-      <div class="row">
-        <button onclick="hideForm()">取消</button>
-        <button style="border-color:var(--acc); color:var(--acc);" onclick="saveProv()">保存</button>
-      </div>
-    </div>
-  </div>
-</div>
+
 </body></html>"""
 
 
