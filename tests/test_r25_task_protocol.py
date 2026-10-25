@@ -16,27 +16,27 @@ MULTILINE = "请帮我完成以下开发任务：\n新建 math_utils.py。\n在�
 
 def test_parse_task_line_sentinel_multiline():
     raw = TASK_SENTINEL + json.dumps(MULTILINE)          # GUI 实际写入的单行
-    assert parse_task_line(raw) == MULTILINE             # 全部内容完整还原
-    assert "\n" in parse_task_line(raw)
+    task, images = parse_task_line(raw)
+    assert task == MULTILINE and images == []            # 全部内容完整还原（R27 起返回二元组）
 
 
 def test_parse_task_line_plain_passthrough():
-    assert parse_task_line("帮我修复登录 bug") == "帮我修复登录 bug"
-    assert parse_task_line("") == ""
-    assert parse_task_line("  ") == "  "                 # 不做静默处理，交由调用方 strip
+    assert parse_task_line("帮我修复登录 bug") == ("帮我修复登录 bug", [])
+    assert parse_task_line("") == ("", [])
+    assert parse_task_line("  ") == ("  ", [])          # 不做静默处理，交由调用方 strip
 
 
 def test_parse_task_line_malformed_falls_back():
     """协议损坏时退回原文而不是丢内容。"""
     raw = TASK_SENTINEL + "{这不是合法 JSON"
-    assert parse_task_line(raw) == "{这不是合法 JSON"
+    assert parse_task_line(raw) == ("{这不是合法 JSON", [])
 
 
 def test_parse_task_line_sentinel_inside_task_survives():
     """任务正文本身含哨兵字样时不受影响（只按前缀切一次，JSON 承载正文）。"""
     inner = "任务内容里包含 " + TASK_SENTINEL + " 字样"
     raw = TASK_SENTINEL + json.dumps(inner)
-    assert parse_task_line(raw) == inner
+    assert parse_task_line(raw) == (inner, [])
 
 
 def test_gui_send_multiline_arrives_intact(tmp_path):

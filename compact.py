@@ -256,8 +256,9 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None, for
              "growth": growth}
     if folded:                  # 只有实际丢弃了细节才归档；幂等空跑不产生审计事件
         _write_audit(name, messages, stats, protected)
-    print(f"  [{name}] 上下文压缩（触发: {trigger}"
-          f"{'，实测 ' + str(measured_tokens) + ' tokens，headroom ' + str(int(adaptive_headroom(growth))) if measured_tokens else ''}）: "
-          f"字符 {stats['chars_before']}->{stats['chars_after']}, "
-          f"折叠 {folded} 个工具组（最大优先）, 受保护 {protected} 组, 保留边界 idx={keep_from}")
+    if folded or protected:                    # 无事可做时不刷日志
+        print(f"  [{name}] 上下文压缩（触发: {trigger}"
+              f"{'，实测 ' + str(measured_tokens) + ' tokens，headroom ' + str(int(adaptive_headroom(growth))) if measured_tokens else ''}）: "
+              f"字符 {stats['chars_before']}->{stats['chars_after']}, "
+              f"折叠 {folded} 个工具组（最大优先）, 受保护 {protected} 组, 保留边界 idx={keep_from}")
     return result, stats

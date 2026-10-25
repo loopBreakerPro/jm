@@ -105,12 +105,17 @@ class AgentProcess:
                     self.lines.append("(引擎已退出)")
                 self.awaiting = False
 
-    def send(self, text: str, raw: bool = False):
+    def send(self, text: str, raw: bool = False, images=None):
         if self.title == "新会话" and text.strip():
             self.title = text.strip().splitlines()[0][:26]   # 会话标题取首条任务
         if self.proc and self.proc.poll() is None:
             try:
-                payload = text if raw else config.TASK_SENTINEL + json.dumps(text)
+                if raw:
+                    payload = text
+                elif images:
+                    payload = config.TASK_SENTINEL + json.dumps({"task": text, "images": images})
+                else:
+                    payload = config.TASK_SENTINEL + json.dumps(text)
                 self.proc.stdin.write(payload + "\n")
                 self.proc.stdin.flush()
             except Exception:
@@ -408,11 +413,17 @@ class Api:
         ap.start()
         return True
 
-    def send(self, text):
+    def send(self, text, images=None):
         ap = self.sessions.get(self.active) if self.active else None
         if ap is None:
             return {"ok": False, "msg": "引擎未启动"}
-        ok = ap.send(text)
+        imgs = None
+        if images:
+            try:
+                imgs = json.loads(images) if isinstance(images, str) else images
+            except ValueError:
+                imgs = None
+        ok = ap.send(text, images=imgs)
         return {"ok": ok, "msg": "" if ok else "引擎未运行"}
 
     def poll(self):
@@ -638,6 +649,13 @@ HTML = """<!DOCTYPE html>
            border-radius:8px; padding:9px 12px; font-size:13.5px; resize:none;
            height:42px; }
   #input:focus { outline:none; border-color:var(--acc); }
+  #imgs { padding:0 14px 6px; display:none; }
+  #imgs .imgw { position:relative; display:inline-block; margin-right:8px; }
+  #imgs img { width:56px; height:56px; object-fit:cover; border-radius:6px;
+              border:1px solid var(--line); }
+  #imgs .x { position:absolute; top:-6px; right:-6px; background:#cf222e; color:#fff;
+             border-radius:50%; width:16px; height:16px; font-size:10px; line-height:16px;
+             text-align:center; cursor:pointer; }
   #approve { display:none; gap:8px; padding:9px 14px; background:#fdf3e0;
              border-top:1px solid #ecd9b0; align-items:center; }
   #approve span { color:var(--warn); font-size:13px; flex:1; }
@@ -693,7 +711,8 @@ HTML = """<!DOCTYPE html>
     <div id="approve"><span>⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
       <button class="y" onclick="answer('y')">批准</button>
       <button class="n" onclick="answer('n')">拒绝</button></div>
-    <div id="bar">
+    <div id="imgs"></div>
+  <div id="bar">
       <span id="status">空闲</span>
       <select id="amode" title="会话权限模式（对新会话生效）">
         <option value="ask">工作区内修改</option>
@@ -702,6 +721,8 @@ HTML = """<!DOCTYPE html>
       </select>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
       <button onclick="copyLog()" title="复制全部输出">复制</button>
+      <button onclick="document.getElementById('imgfile').click()" title="附加图片（≤4MB，最多4张）">📷</button>
+      <input type="file" id="imgfile" accept="image/*" multiple style="display:none">
       <button onclick="stopAll()">停止</button>
       <button onclick="send()">发送</button>
     </div>
@@ -785,12 +806,40 @@ async function tick(){
     document.getElementById('approve').style.display = r.awaiting ? 'flex' : 'none';
   } catch(e) {}
 }
+let pendingImages = [];
+function addImages(files){
+  for(const f of files){
+    if(!f.type || !f.type.startsWith('image/')){ add(['[跳过非图片文件] ' + f.name]); continue; }
+    if(f.size > 4 * 1024 * 1024){ add(['[图片超 4MB 已跳过] ' + f.name]); continue; }
+    if(pendingImages.length >= 4){ add(['[单条消息最多 4 张图片]']); break; }
+    const rd = new FileReader();
+    rd.onload = function(){ pendingImages.push(rd.result); renderImgs(); };
+    rd.readAsDataURL(f);
+  }
+}
+function renderImgs(){
+  const box = document.getElementById('imgs');
+  box.innerHTML = pendingImages.length ? 'block' : '';
+  box.style.display = pendingImages.length ? 'block' : 'none';
+  box.textContent = '';
+  pendingImages.forEach(function(d, i){
+    const w = document.createElement('span'); w.className = 'imgw';
+    const im = document.createElement('img'); im.src = d;
+    const x = document.createElement('span'); x.textContent = '✕';
+    x.onclick = function(){ pendingImages.splice(i, 1); renderImgs(); };
+    w.appendChild(im); w.appendChild(x); box.appendChild(w);
+  });
+}
 async function send(){
   const t = document.getElementById('input');
-  const text = t.value.trim(); if(!text) return;
+  const text = t.value.trim();
+  if(!text && !pendingImages.length) return;
   stick = true;
   if(!awaiting){ await pywebview.api.ensure(); }
-  await pywebview.api.send(text); t.value = ''; tick();
+  const imgs = pendingImages.slice();
+  pendingImages = []; renderImgs();
+  await pywebview.api.send(text, JSON.stringify(imgs));
+  t.value = ''; tick();
 }
 async function answer(c){ await pywebview.api.answer(c); }
 async function pick(){
@@ -1055,6 +1104,19 @@ async function refreshProjects(){
 }
 document.getElementById('input').addEventListener('keydown', function(e){
   if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); }
+});
+document.getElementById('input').addEventListener('paste', function(e){
+  const items = (e.clipboardData || {}).items || [];
+  const files = [];
+  for(const it of items){
+    if(it.type && it.type.indexOf('image/') === 0){
+      const f = it.getAsFile(); if(f) files.push(f);
+    }
+  }
+  if(files.length){ e.preventDefault(); addImages(files); }
+});
+document.getElementById('imgfile').addEventListener('change', function(){
+  addImages(Array.from(this.files || [])); this.value = '';
 });
 window.addEventListener('pywebviewready', async function(){
   try {

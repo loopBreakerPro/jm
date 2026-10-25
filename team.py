@@ -239,9 +239,9 @@ class TeamAgent:
         self._coordinator = coordinator
         return coordinator
 
-    def run(self, task: str):
+    def run(self, task: str, images=None):
         try:
-            return self._get_coordinator().run(task)
+            return self._get_coordinator().run(task, images=images)
         finally:
             self._save_state()
 
@@ -310,12 +310,12 @@ def main():
         try:
             while True:
                 try:
-                    task = parse_task_line(input("\n任务> ")).strip()
+                    task, images = parse_task_line(input("\n任务> "))
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not task or task.lower() in ("exit", "quit"):
                     break
-                team.run(task)
+                team.run(task, images=images)
         finally:
             team.close()              # 清理各代理的 MCP 子进程
 

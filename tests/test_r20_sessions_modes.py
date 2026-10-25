@@ -12,24 +12,35 @@ from app import AgentProcess
 
 
 def test_two_sessions_coexist_independent(tmp_path):
-    """两个引擎会话同时运行：各自独立收发，切换不互相终止（核心需求）。"""
+    """两个引擎会话同时运行：各自独立收发，切换/停止互不影响（核心需求）。
+    用确定性 stub 引擎——真实模型延迟不应影响单元测试（真实链路由评测覆盖）。"""
+    script = Path(__file__).resolve().parents[1] / "tests" / "echo_stub.py"
+
     s1 = AgentProcess("agent", tmp_path)
+    s1._argv = lambda: [sys.executable, "-u", str(script)]
     s2 = AgentProcess("agent", tmp_path)
+    s2._argv = lambda: [sys.executable, "-u", str(script)]
     assert s1.start() and s2.start()
-    deadline = time.time() + 30
+    deadline = time.time() + 20
     while time.time() < deadline and not (s1.running() and s2.running()):
-        time.sleep(0.2)
+        time.sleep(0.1)
     assert s1.running() and s2.running()
-    s1.send("直接回答:甲"); s2.send("直接回答:乙")
+    s1.send("task-aaa"); s2.send("task-bbb")
     out1, out2 = "", ""
-    deadline = time.time() + 90
-    while time.time() < deadline and not ("[agent]" in out1 and "[agent]" in out2):
+    deadline = time.time() + 20
+    while time.time() < deadline and not ("GOT:task-aaa" in out1 and "GOT:task-bbb" in out2):
         out1 += "\n".join(s1.drain())
         out2 += "\n".join(s2.drain())
-        time.sleep(0.3)
-    assert "甲" in out1 and "乙" in out2            # 各自拿到各自的回答
+        time.sleep(0.1)
+    assert "task-aaa" in out1 and "task-bbb" in out2   # 各自拿到各自的回答（哨兵 JSON 单行）
     s1.stop()
     assert not s1.running() and s2.running()        # 停止一个不影响另一个
+    s2.send("task-ccc")
+    out2b = ""
+    deadline = time.time() + 15
+    while time.time() < deadline and "task-ccc" not in out2b:
+        out2b += "\n".join(s2.drain()); time.sleep(0.1)
+    assert "task-ccc" in out2b
     s2.stop()
 
 

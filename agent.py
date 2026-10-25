@@ -39,19 +39,28 @@ from tools import Toolset
 TASK_SENTINEL = config.TASK_SENTINEL
 
 
-def parse_task_line(line: str) -> str:
-    """解析任务输入行。GUI 通过「哨兵 + JSON」单行协议发送多行任务
-    （引擎的 input() 只能读单行，多行任务必须转义承载，否则只剩第一行——
-    曾导致 GUI 多行任务正文全部丢失）；普通终端输入不含哨兵，原样返回。"""
+def parse_task_line(line: str):
+    """解析任务输入行，返回 (task, images)。
+
+    GUI 通过「哨兵 + JSON」单行协议发送任务（引擎的 input() 只能读单行，
+    多行任务必须转义承载，否则只剩第一行——曾导致 GUI 多行任务正文全部丢失）。
+    协议体为 {"task": ..., "images": [dataURL,...]}（支持图像输入）；
+    兼容旧的纯字符串形式与普通终端输入。协议损坏时退回原文，不静默丢内容。"""
     if line.startswith(TASK_SENTINEL):
         try:
-            task = json.loads(line[len(TASK_SENTINEL):])
-            if isinstance(task, str) and task.strip():
-                return task
+            data = json.loads(line[len(TASK_SENTINEL):])
+            if isinstance(data, dict) and "task" in data:
+                task = str(data.get("task") or "")
+                images = data.get("images") or []
+                if not isinstance(images, list):
+                    images = []
+                return task, images
+            if isinstance(data, str) and data.strip():
+                return data, []
         except ValueError:
             pass
-        return line[len(TASK_SENTINEL):]          # 协议损坏时退回原文，不静默丢内容
-    return line
+        return line[len(TASK_SENTINEL):], []      # 协议损坏时退回原文，不静默丢内容
+    return line, []
 
 # 项目指令文件（按顺序取第一个存在的），类似 Claude Code 的 CLAUDE.md / Codex 的 AGENTS.md
 _INSTRUCTION_FILES = ("AGENTS.md", "agents.md", "CLAUDE.md", "PI.md")
@@ -268,14 +277,45 @@ class CodingAgent:
                 and self.messages[0]["content"] != new:
             self.messages[0]["content"] = new
 
-    def run(self, task: str, max_turns: int = None):
-        """执行任务直到模型给出纯文本总结；返回总结文本（中止/达上限则返回 None）。"""
+    _IMG_RE = re.compile(
+        r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$")
+
+    def _sanitize_images(self, images):
+        """校验图像：格式/大小/数量，超限的丢弃并在任务文本附注（不静默）。"""
+        notes, kept = [], []
+        for i, du in enumerate(images or []):
+            du = str(du).strip()
+            if not self._IMG_RE.match(du):
+                notes.append(f"图片{i + 1} 格式不支持（仅 png/jpeg/webp/gif），已忽略")
+                continue
+            b64 = du.split(",", 1)[1]
+            if len(b64) * 3 // 4 > config.MAX_IMAGE_MB * 1024 * 1024:
+                notes.append(f"图片{i + 1} 超过 {config.MAX_IMAGE_MB}MB 上限，已忽略")
+                continue
+            kept.append(du)
+            if len(kept) >= config.MAX_IMAGES:
+                notes.append(f"单条消息最多 {config.MAX_IMAGES} 张图片，其余已忽略")
+                break
+        return kept, notes
+
+    def run(self, task: str, max_turns: int = None, images=None):
+        """执行任务直到模型给出纯文本总结；返回总结文本（中止/达上限则返回 None）。
+        images 为 data-URL 列表（GUI 上传的截图），随用户消息以多模态 content
+        发送——需要所用模型支持视觉输入。"""
         max_turns = max_turns or config.MAX_TURNS
         self._refresh_system_prompt()
         self._run_id = uuid.uuid4().hex[:8]
         changes_at_start = self.toolset.file_changes
         task = strip_surrogates(task)   # 输入兜底消毒：坏字符不进历史、不发往 API
-        self.messages.append({"role": "user", "content": task})
+        imgs, notes = self._sanitize_images(images or [])
+        if notes:
+            task = task + "\n\n[系统注：" + "；".join(notes) + "]"
+        self._last_images = len(imgs)
+        if imgs:
+            content = [{"type": "text", "text": task}] +                 [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
+            self.messages.append({"role": "user", "content": content})
+        else:
+            self.messages.append({"role": "user", "content": task})
         self._persist(self.messages[-1])
         journal.log_event(self.name, "run_start", task=task[:200])
         t0 = time.monotonic()
@@ -348,8 +388,12 @@ class CodingAgent:
                 self._dump_api_error(e)                 # 现场转储：定位坏字符来源
                 where = f"，可用 python agent.py --resume {self.session_file} 续跑" \
                     if self.session_file else ""
+                hint = ""
+                if getattr(self, "_last_images", 0):
+                    hint = ("（本任务包含图片：若错误与图像输入有关，"
+                            "请在设置中切换支持视觉的模型，如 GLM-4V / Qwen-VL）")
                 print(f"\n[{self.name}] API 调用失败（{type(e).__name__}: {str(e)[:120]}），"
-                      f"已终止本任务。进度已保存{where}")
+                      f"已终止本任务。{hint}进度已保存{where}")
                 return None
             usage = getattr(resp, "usage", None)
             if usage:
@@ -557,12 +601,12 @@ def main():
             print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，exit 退出。")
             while True:
                 try:
-                    task = parse_task_line(input("\n任务> ")).strip()
+                    task, images = parse_task_line(input("\n任务> "))
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not task or task.lower() in ("exit", "quit"):
                     break
-                agent.run(task)
+                agent.run(task, images=images)
     finally:
         agent.close()
 

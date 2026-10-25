@@ -22,6 +22,10 @@ APPROVAL_MODE = os.environ.get("APPROVAL_MODE", "ask")
 HOOKS_ENABLE = os.environ.get("HOOKS_ENABLE", "1") != "0"
 PERMISSIONS_ENABLE = os.environ.get("PERMISSIONS_ENABLE", "1") != "0"
 
+# 图像输入：单张大小上限（MB）与单条消息张数上限；引擎侧强制校验
+MAX_IMAGE_MB = int(os.environ.get("MAX_IMAGE_MB", "4"))
+MAX_IMAGES = int(os.environ.get("MAX_IMAGES", "4"))
+
 # 保留期清理：sessions/logs/snapshots 中超过 N 天未修改的文件在启动时删除。
 # 默认 0 = 关闭（防止升级后误删历史）；建议 30
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "0"))
