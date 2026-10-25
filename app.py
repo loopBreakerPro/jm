@@ -793,6 +793,11 @@ HTML = """<!DOCTYPE html>
   #form input:focus { outline:none; border-color:var(--acc); }
   #form .row { display:flex; gap:8px; margin-top:12px; justify-content:flex-end; }
   #form .err { color:#cf222e; font-size:12px; margin-top:6px; display:none; }
+  #form .err.ok { color:var(--ok); }
+  #f_sugs { border:1px solid var(--acc); border-radius:6px; margin-top:4px;
+            max-height:150px; overflow-y:auto; background:#fff; }
+  #f_sugs .sug { padding:6px 10px; font-size:13px; cursor:pointer; }
+  #f_sugs .sug:hover { background:var(--sel); color:var(--acc); }
   #chgs { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
           z-index:50; align-items:center; justify-content:center; }
   #chgs .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
@@ -886,6 +891,7 @@ HTML = """<!DOCTYPE html>
         <input id="f_model" list="f_models_list" placeholder="deepseek-chat" style="flex:1;">
         <button onclick="fetchModels()" style="flex:none;">获取模型</button>
       </div>
+      <div id="f_sugs" style="display:none;"></div>
       <datalist id="f_models_list"></datalist>
       <label>规划模型（可选，总代理/规划用，如 deepseek-reasoner）</label>
       <input id="f_planner" placeholder="留空则与模型一致">
@@ -1160,16 +1166,29 @@ async function fetchModels(){
   err.textContent = '正在获取模型列表…';
   const r = await pywebview.api.fetch_models(url, key);
   const dl = document.getElementById('f_models_list'); dl.innerHTML = '';
+  const sugs = document.getElementById('f_sugs'); sugs.innerHTML = '';
   if(!r.ok){
-    err.style.color = '#cf222e';
+    err.className = 'err'; err.style.color = '#cf222e';
     err.textContent = '获取失败：' + r.msg + '（仍可手动输入模型名）';
+    sugs.style.display = 'none';
     return;
   }
   for(const m of r.models){
     const o = document.createElement('option'); o.value = m; dl.appendChild(o);
   }
-  err.style.color = 'var(--ok)';
-  err.textContent = '获取到 ' + r.models.length + ' 个模型，点击输入框即可下拉选择';
+  // 自定义建议列表：不依赖原生 datalist 弹层（WebView2 下偶发不显示）
+  for(const m of r.models){
+    const it = document.createElement('div');
+    it.className = 'sug'; it.textContent = m;
+    it.onclick = function(){
+      document.getElementById('f_model').value = m;
+      sugs.style.display = 'none';
+    };
+    sugs.appendChild(it);
+  }
+  sugs.style.display = 'block';
+  err.className = 'err ok';
+  err.textContent = '获取到 ' + r.models.length + ' 个模型，点击下方列表选择（或手动输入）';
 }
 async function saveProv(){
   const payload = {
