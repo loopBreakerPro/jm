@@ -36,3 +36,15 @@ def test_agent_registers_mcp_tools(config_module, tmp_path, monkeypatch):
     finally:
         a.close()
         config_module.MCP_ENABLE = False
+
+
+def test_mcp_child_env_sanitized():
+    """修复前：MCP 服务器子进程能取回 API_KEY（已取证 sk-MCP-LEAK-999）。"""
+    import os
+    os.environ["API_KEY"] = "sk-MCP-LEAK-TEST"
+    probe = str(Path(__file__).parent / "mcp_env_probe_server.py")
+    c = McpClient("envprobe", [sys.executable, "-u", probe])
+    try:
+        assert c.call("probe", {}) == "None"              # 子进程里变量已不存在
+    finally:
+        c.close()

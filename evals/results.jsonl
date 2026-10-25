@@ -1,2 +1,17 @@
 {"id": "bugfix", "pass": true, "exit": 0, "ts": "2026-10-25 02:15:38", "wall_s": 4.7, "file_changes": 1, "check_out": "CHECK_OK\n"}
 {"id": "tdd-fib", "pass": true, "exit": 0, "ts": "2026-10-25 02:15:44", "wall_s": 5.9, "file_changes": 2, "check_out": "CHECK_OK\n"}
+{"id": "bugfix", "pass": false, "exit": 1, "ts": "2026-10-25 02:37:49", "wall_s": 3.3, "file_changes": 0, "check_out": "Traceback (most recent call last):\n  File \"D:\\ideaproject\\pi\\evals\\runs\\bugfix-20261025-023746\\_check.py\", line 3, in <module>\n    assert add(2, 3) == 5, f\"add(2,3) = {add(2, 3)}\"\n           ^^^^^^^^^^^^^^\nAssertionError: add(2,3) = -1\n"}
+{"id": "refactor-dedup", "pass": true, "exit": 0, "ts": "2026-10-25 02:38:07", "wall_s": 17.8, "file_changes": 2, "check_out": "CHECK_OK\n"}
+{"id": "tdd-fib", "pass": true, "exit": 0, "ts": "2026-10-25 02:38:13", "wall_s": 5.7, "file_changes": 2, "check_out": "CHECK_OK\n"}
+{"id": "bugfix", "pass": true, "exit": 0, "ts": "2026-10-25 02:40:17", "wall_s": 4.5, "file_changes": 1, "check_out": "CHECK_OK\n"}
+{"id": "refactor-dedup", "pass": true, "exit": 0, "ts": "2026-10-25 02:40:24", "wall_s": 7.7, "file_changes": 3, "check_out": "CHECK_OK\n"}
+{"id": "tdd-fib", "pass": true, "exit": 0, "ts": "2026-10-25 02:40:30", "wall_s": 5.7, "file_changes": 2, "check_out": "CHECK_OK\n"}
+{"id": "bugfix", "pass": true, "exit": 0, "ts": "2026-10-25 08:30:37", "wall_s": 4.5, "file_changes": 1, "check_out": "CHECK_OK\n"}
+{"id": "refactor-dedup", "pass": true, "exit": 0, "ts": "2026-10-25 08:30:48", "wall_s": 11.1, "file_changes": 3, "check_out": "CHECK_OK\n"}
+{"id": "tdd-fib", "pass": true, "exit": 0, "ts": "2026-10-25 08:30:55", "wall_s": 6.3, "file_changes": 2, "check_out": "CHECK_OK\n"}
+{"id": "bugfix", "pass": true, "exit": 0, "ts": "2026-10-25 08:31:01", "wall_s": 4.7, "file_changes": 1, "check_out": "CHECK_OK\n"}
+{"id": "refactor-dedup", "pass": true, "exit": 0, "ts": "2026-10-25 08:31:10", "wall_s": 9.2, "file_changes": 3, "check_out": "CHECK_OK\n"}
+{"id": "tdd-fib", "pass": true, "exit": 0, "ts": "2026-10-25 08:31:15", "wall_s": 5.5, "file_changes": 2, "check_out": "CHECK_OK\n"}
+{"id": "bugfix", "pass": true, "exit": 0, "ts": "2026-10-25 08:36:06", "wall_s": 4.5, "turns": 5, "run_id": "3da4ee87", "file_changes": 1, "check_out": "CHECK_OK\n"}
+{"id": "refactor-dedup", "pass": true, "exit": 0, "ts": "2026-10-25 08:36:14", "wall_s": 8.2, "turns": 8, "run_id": "7fba0e61", "file_changes": 3, "check_out": "CHECK_OK\n"}
+{"id": "tdd-fib", "pass": true, "exit": 0, "ts": "2026-10-25 08:36:22", "wall_s": 7.3, "turns": 7, "run_id": "69ff1988", "file_changes": 2, "check_out": "CHECK_OK\n"}

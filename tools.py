@@ -28,9 +28,10 @@ import journal
 import snapshot
 from redact import redact, scan_secrets
 
-# glob/grep 搜索时跳过的目录
+# glob/grep/repo_map 搜索时跳过的目录（含运行产物：会话/日志/快照，防噪音与误泄）
 IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__",
-               ".venv", "venv", ".idea", ".vscode", "dist", "build", ".pytest_cache"}
+               ".venv", "venv", ".idea", ".vscode", "dist", "build", ".pytest_cache",
+               "sessions", "logs", "snapshots"}
 
 # 需要确认（main）/拦截（worker）的危险命令
 DANGEROUS_CMD = re.compile(
@@ -50,8 +51,9 @@ DANGEROUS_CMD = re.compile(
     re.IGNORECASE,
 )
 
-# 独立出现的环境变量导出（dump 全部环境变量，可能带出密钥）
-_ENV_DUMP = re.compile(r"(?i)(^|[\s&|;])(set|env|printenv)\s*$")
+# 独立出现的环境变量导出命令（dump 全部环境变量，可能带出密钥）。
+# 锚定行首：避免误伤 "python -m venv env" 这类以 env 结尾的正常命令
+_ENV_DUMP = re.compile(r"(?i)^\s*(set|env|printenv)\s*$")
 
 # 依赖变更（main 角色需确认；worker 在自己目录内装依赖是常规操作）
 _INSTALL_CMD = re.compile(
@@ -70,6 +72,25 @@ NETWORK_CMD = re.compile(
 _INSTALLERS = ((r"\bpip\b|\bpoetry\b|\buv\b", "pypi.org"),
                (r"\bnpm\b|\byarn\b|\bpnpm\b", "registry.npmjs.org"))
 
+# 命令中出现的 URL（白名单按主机精确匹配，阻断 ?ref=pypi.org 这类子串穿透）
+_URL_RE = re.compile(r"https?://([^/\s'\"<>]+)")
+
+# 模型驱动的子进程要剔除的敏感环境变量（防 print(os.environ) 把密钥打进上下文）
+_SENSITIVE_ENV = re.compile(r"(?i)(api.?key|secret|token|passwd|password"
+                            r"|credential|private.?key)")
+
+# shell 输出重定向目标（> / >>，含无空格形式如 echo x>f）：越界拒绝、界内先快照，
+# 堵住绕过路径沙箱和快照的通道
+_REDIRECT_RE = re.compile(r">{1,2}\s*([^\s|&<>()\"']+)")
+_DEVICE_NAMES = {"NUL", "CON", "PRN", "AUX", "LPT1"}
+
+
+def _child_env():
+    """构造子进程环境：剔除名称含密钥特征的变量（ENV_ALLOW 可显式豁免）。"""
+    keep = {s.strip().upper() for s in config.ENV_ALLOW if s.strip()}
+    return {k: v for k, v in os.environ.items()
+            if k.upper() in keep or not _SENSITIVE_ENV.search(k)}
+
 # 测试文件特征：修改已有测试文件需审批（防"改测试凑通过"）
 _TEST_FILE = re.compile(
     r"([\\/])(tests?|__tests__)([\\/])"
@@ -85,6 +106,9 @@ _ENV_ERR = re.compile(
     r"|Permission denied|拒绝访问|No such file or directory",
     re.IGNORECASE)
 
+# 假成功特征：退出码 0 但输出含错误关键词（HTTP 200 ≠ 业务成功）
+_FAKE_OK = re.compile(r"(?i)\b(error|failed|failure|traceback|exception|fatal)\b")
+
 # 审批/拒绝/越权记录的输出特征：命中任意一条的工具结果永不压缩（compact.py 引用）
 REFUSAL_MARKERS = (
     "用户拒绝了该命令",
@@ -95,6 +119,7 @@ REFUSAL_MARKERS = (
     "已被外部修改",                # mtime 冲突：安全拒绝，防止覆盖他人改动
     "受保护路径",                   # .git/sessions/logs/自身源码：不可变事实，禁止改写
     "凭据文件",                     # .env：读写都拦，防 API Key 进上下文
+    "重定向目标越界",               # shell 重定向写出根目录：路径沙箱拒绝
     "路径越界",
 )
 
@@ -211,6 +236,9 @@ class Toolset:
         self.name = name
         self.file_changes = 0        # 成功的写/改文件次数（供预算与打转检测读取）
         self.successful_cmds = 0     # exit_code=0 的命令次数
+        self.write_attempts = 0      # 写/改尝试次数（含失败：活跃度信号，防误杀修复流程）
+        self.cmd_attempts = 0        # 命令执行尝试次数（含失败）
+        self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}              # path -> st_mtime_ns，外部修改检测
         self._extra_ignores = self._load_gitignore()
 
@@ -246,11 +274,14 @@ class Toolset:
                 + text[-half:])
 
     def _searchable(self, p: Path) -> bool:
-        """glob/grep/repo_map 是否应扫描该路径（忽略目录 + .gitignore）。"""
+        """glob/grep/repo_map 是否应扫描该路径（忽略目录 + .gitignore + 凭据文件）。
+        .env 在此排除：防 grep 把密钥原文搜进上下文（read_file 有更明确的拦截提示）。"""
         ignored = IGNORE_DIRS | ({"workspace"} if self.role == "main" else set())
         if set(p.parts) & ignored:
             return False
         rel = p.relative_to(self.root).as_posix()
+        if _ENV_FILE.search(rel):
+            return False
         for pat in self._extra_ignores:
             if (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat + "/*")
                     or any(fnmatch.fnmatch(part, pat) for part in rel.split("/"))):
@@ -264,6 +295,11 @@ class Toolset:
         return bool(DANGEROUS_CMD.search(cmd) or _ENV_DUMP.search(cmd))
 
     def _net_allowed(self, cmd: str) -> bool:
+        hosts = [h.rsplit("@", 1)[-1].split(":")[0].lower()      # 去 user@ 与端口
+                 for h in _URL_RE.findall(cmd)]
+        if hosts:     # 出现 URL 时按主机匹配（等值或子域），不回退子串匹配
+            return all(any(h == e.lower() or h.endswith("." + e.lower())
+                           for e in config.NET_ALLOW if e) for h in hosts)
         for s in config.NET_ALLOW:
             if s and s in cmd:
                 return True
@@ -372,6 +408,9 @@ class Toolset:
             return guard
         if p.stat().st_size > 50_000_000:
             return f"文件过大（{p.stat().st_size // (1024 * 1024)}MB），拒绝读取；请用 grep 定位关键内容"
+        # 钳制非法输入（模型可能传 0/负数，负切片会给出错误结果而不是报错）
+        offset = max(1, int(offset or 1))
+        limit = max(1, int(limit or 2000))
         text, bom, _ = self._read_text_meta(p)
         self._seen[p] = p.stat().st_mtime_ns
         lines = text.splitlines()
@@ -385,6 +424,7 @@ class Toolset:
     def write_file(self, path: str, content: str) -> str:
         """创建或整体覆盖一个文件（覆盖前必须先 read_file；.py 先过语法校验）。"""
         p = self._safe_path(path)
+        self.write_attempts += 1
         guard = self._guard_paths(p, writing=True)
         if guard:
             return guard
@@ -419,8 +459,11 @@ class Toolset:
         return f"已写入 {p}（{len(content)} 字符）{note}"
 
     def edit_file(self, path: str, old_string: str, new_string: str) -> str:
-        """精确字符串替换。old_string 必须唯一；.py 结果先过语法校验再落盘。"""
+        """精确字符串替换。old_string 必须唯一；.py 结果先过语法校验再落盘。
+        匹配在换行归一化后的文本上进行（CRLF 文件的跨行 old_string 也能命中），
+        写回时按原文件风格还原 CRLF。"""
         p = self._safe_path(path)
+        self.write_attempts += 1
         guard = self._guard_paths(p, writing=True)
         if guard:
             return guard
@@ -434,12 +477,14 @@ class Toolset:
         if conflict:
             return conflict
         text, bom, crlf = self._read_text_meta(p)
-        count = text.count(old_string)
+        norm = text.replace("\r\n", "\n")                # 归一化后匹配
+        old_norm = old_string.replace("\r\n", "\n")
+        count = norm.count(old_norm)
         if count == 0:
             raise ValueError("old_string 未在文件中找到，请先 read_file 确认原文（注意缩进和空格）")
         if count > 1:
             raise ValueError(f"old_string 出现了 {count} 次，请在前后多带几行上下文使其唯一")
-        candidate = text.replace(old_string, new_string, 1)
+        candidate = norm.replace(old_norm, new_string.replace("\r\n", "\n"), 1)
         self._py_check(p, candidate)
         snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
         self._write_text_meta(p, candidate, bom, crlf)
@@ -452,10 +497,33 @@ class Toolset:
             note = f"\n⚠ 新增内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
         return f"已修改 {p}{note}"
 
+    def _guard_redirects(self, cmd: str):
+        """shell 重定向目标：写出根目录的拒绝；界内目标执行前先快照（含新建，
+        --undo 可回滚 shell 写入）。返回拒绝消息或 None。"""
+        for m in _REDIRECT_RE.finditer(cmd):
+            t = m.group(1).strip('"')
+            if not t or t.upper() in _DEVICE_NAMES:
+                continue
+            tp = Path(t)
+            tp = (self.root / tp).resolve() if not tp.is_absolute() else tp.resolve()
+            if tp != self.root and self.root not in tp.parents:
+                return (f"已拦截：重定向目标越界（{self.name} 只能在 {self.root} "
+                        f"内写文件）: {t}")
+            if tp != self.root:
+                snapshot.save(self.root, tp.relative_to(self.root).as_posix(),
+                              tp.read_bytes() if (tp.exists() and tp.is_file()) else None)
+        return None
+
     def run_command(self, cmd: str, timeout: int = 120) -> str:
         """在根目录执行 shell 命令。独立进程组运行，超时杀整个进程树。"""
         cmd = cmd.strip()
+        self.cmd_attempts += 1
+        timeout = min(max(5, int(timeout or 120)), 600)   # 钳制到 [5, 600] 秒
         guard = self._network_guard(cmd)
+        if guard:
+            journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+            return guard
+        guard = self._guard_redirects(cmd)
         if guard:
             journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
             return guard
@@ -472,7 +540,8 @@ class Toolset:
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
                 return "用户拒绝了该命令，未执行"
         kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
-                  "encoding": "utf-8", "errors": "replace", "cwd": self.root}
+                  "encoding": "utf-8", "errors": "replace", "cwd": self.root,
+                  "env": _child_env()}
         mem_bytes = max(0, config.CMD_MEM_LIMIT_MB) * 1024 * 1024
         job = suspended = None
         if os.name == "nt":
@@ -527,6 +596,14 @@ class Toolset:
             self.successful_cmds += 1
         out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
         result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
+        if p.returncode == 0 and _FAKE_OK.search(out_full):
+            result += ("\n⚠ 疑似假成功：退出码为 0，但输出含错误特征"
+                       "（HTTP 200/退出码 0 不等于业务成功），请核实业务结果")
+        prev, n = self._cmd_streak or (None, 0)
+        self._cmd_streak = (cmd, n + 1) if prev == cmd else (cmd, 1)
+        if self._cmd_streak[1] >= 3:
+            result += (f"\n⚠ 幂等警示：该命令已连续执行 {self._cmd_streak[1]} 次。"
+                       f"若含副作用（写入/删除/发送），请确认不是重复执行")
         outcome = ("ok" if p.returncode == 0
                    else ("env" if _ENV_ERR.search(out_full) else "code"))
         journal.log_event(self.name, "cmd", cmd=cmd[:200],

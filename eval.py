@@ -17,6 +17,7 @@ from pathlib import Path
 
 from agent import CodingAgent
 from tools import Toolset
+from tools import _child_env as tools_child_env
 
 ROOT = Path(__file__).resolve().parent
 TASKS = ROOT / "evals" / "tasks"
@@ -26,6 +27,9 @@ MAX_TURNS = 15
 
 def run_task(task_dir: Path) -> bool:
     spec = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    # 同一任务只保留最近 2 次运行目录，避免 evals/runs 无限累积
+    for old in sorted(RUNS.glob(f"{task_dir.name}-*"))[:-2]:
+        shutil.rmtree(old, ignore_errors=True)
     ws = RUNS / f"{task_dir.name}-{time.strftime('%Y%m%d-%H%M%S')}"
     ws.mkdir(parents=True, exist_ok=True)
     for name, content in (spec.get("setup") or {}).items():
@@ -43,10 +47,13 @@ def run_task(task_dir: Path) -> bool:
         agent.close()
     r = subprocess.run(spec.get("check_command", "python _check.py"), shell=True,
                        capture_output=True, text=True, cwd=ws, timeout=120,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace",
+                       env=tools_child_env())
     rec = {"id": task_dir.name, "pass": r.returncode == 0, "exit": r.returncode,
            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
            "wall_s": round(time.monotonic() - t0, 1),
+           "turns": getattr(agent, "last_turns", 0),
+           "run_id": getattr(agent, "_run_id", ""),
            "file_changes": agent.toolset.file_changes,
            "check_out": ((r.stdout or "") + (r.stderr or ""))[:400]}
     with open(ROOT / "evals" / "results.jsonl", "a", encoding="utf-8") as f:
