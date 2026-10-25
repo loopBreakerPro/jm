@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# 构建 pi.exe 并做校验（哈希确认替换成功），失败即非零退出。
+# 用法: bash build.sh            # 仅构建
+#       bash build.sh --release  # 构建 + 上传 GitHub Release
+set -euo pipefail
+cd "$(dirname "$0")"
+
+echo "== 1/3 关闭运行中的 pi.exe =="
+taskkill //F //IM pi.exe 2>/dev/null || true
+sleep 2
+
+echo "== 2/3 构建 =="
+python -m PyInstaller --onefile --windowed --name pi \
+  --distpath dist-new --workpath build-new app.py --noconfirm > ._build.log 2>&1 \
+  || { echo "构建失败:"; tail -5 ._build.log; rm -f ._build.log; exit 1; }
+
+NEW=$(md5sum dist-new/pi.exe | cut -d' ' -f1)
+cp dist-new/pi.exe dist/pi.exe || { echo "复制失败（文件被占用？）"; exit 1; }
+CUR=$(md5sum dist/pi.exe | cut -d' ' -f1)
+if [ "$NEW" != "$CUR" ]; then
+  echo "✗ 校验失败：dist/pi.exe 哈希与新构建不一致（$NEW vs $CUR）"
+  exit 1
+fi
+cp .env dist/.env 2>/dev/null || true
+rm -rf dist-new build-new ._build.log
+echo "✓ 构建完成并通过哈希校验: $NEW"
+ls -la dist/pi.exe | awk '{printf "  dist/pi.exe  %.1f MB  %s %s %s\n", $5/1048576, $6, $7, $8}'
+
+if [ "${1:-}" = "--release" ]; then
+  echo "== 3/3 上传 Release 资产 =="
+  export GH_TOKEN=$(printf "protocol=https\nhost=github.com\n" | git credential fill 2>/dev/null | grep '^password=' | cut -d= -f2-)
+  [ -n "$GH_TOKEN" ] || { echo "未取到 GitHub 凭据"; exit 1; }
+  AID=$(curl -s -H "Authorization: token $GH_TOKEN" \
+        https://api.github.com/repos/zzq-p/jm/releases/latest \
+        | python -c "import json,sys; a=json.load(sys.stdin)['assets']; print(a[0]['id'] if a else '')")
+  [ -n "$AID" ] && curl -s -X DELETE -H "Authorization: token $GH_TOKEN" \
+      "https://api.github.com/repos/zzq-p/jm/releases/assets/$AID" -o /dev/null
+  RID=$(curl -s -H "Authorization: token $GH_TOKEN" \
+        https://api.github.com/repos/zzq-p/jm/releases/latest \
+        | python -c "import json,sys; print(json.load(sys.stdin)['id'])")
+  curl -s -X POST -H "Authorization: token $GH_TOKEN" \
+       -H "Content-Type: application/octet-stream" \
+       --data-binary @dist/pi.exe \
+       "https://uploads.github.com/repos/zzq-p/jm/releases/$RID/assets?name=pi.exe" \
+       --max-time 570 \
+    | python -c "import json,sys; d=json.load(sys.stdin); print('✓ 资产已上传:', d.get('state'), round(d.get('size',0)/1048576,1), 'MB')"
+fi

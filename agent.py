@@ -278,10 +278,21 @@ class CodingAgent:
                     delay = min(delay * 2, 30)
         raise last
 
+    @staticmethod
+    def _stdout_is_tty() -> bool:
+        """是否运行在真实终端（决定流式输出用纯文本还是协议行）。"""
+        try:
+            return bool(sys.stdout.isatty())
+        except Exception:
+            return False
+
     def _consume_stream(self, stream):
         """消费流式响应：增量文本实时推送（哨兵协议行），工具调用增量按
-        index 聚合；返回与非流式一致的 resp 形态（pi_streamed 标记已流式）。"""
+        index 聚合；返回与非流式一致的 resp 形态（pi_streamed 标记已流式）。
+        终端（TTY）直接打印纯文本打字机效果；被管道/桌面版读取时改用
+        @@PI-DELTA@@ 协议行（否则用户会在终端看到原始协议串）。"""
         content, tool_calls, usage = "", {}, None
+        tty = self._stdout_is_tty()
         for chunk in stream:
             u = getattr(chunk, "usage", None)
             if u:
@@ -293,7 +304,10 @@ class CodingAgent:
                 piece = getattr(d, "content", None)
                 if piece:
                     content += piece
-                    print(config.DELTA_SENTINEL + json.dumps(piece), flush=True)
+                    if tty:
+                        print(piece, end="", flush=True)
+                    else:
+                        print(config.DELTA_SENTINEL + json.dumps(piece), flush=True)
                 for tcd in (getattr(d, "tool_calls", None) or []):
                     slot = tool_calls.setdefault(getattr(tcd, "index", 0),
                                                  {"id": None, "name": "", "args": ""})
