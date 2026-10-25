@@ -21,6 +21,18 @@ python agent.py "写一个 Python 猜数字游戏，写完运行验证它工作�
 只读分析：`python agent.py --read-only "分析 X 并给出修改建议"`（无写/执行工具）。
 外部工具：配置 `mcp.json` 接入任意 MCP 服务器（工具名 `mcp__<服务器>__<工具>`）。
 
+**在任意项目文件夹里干活**（像 Codex / Claude Code 一样）：
+
+```bash
+cd D:\你的项目
+python D:\ideaproject\pi\agent.py -C .          # 单智能体；团队：team.py -C .
+```
+
+`-C/--cd 路径` 把智能体根目录切到目标文件夹——该项目的 `AGENTS.md`、
+`.gitignore` 随目录生效，路径沙箱也以它为界。凭据从 **pi 安装目录**的
+`.env`（或系统环境变量）读取，不会在目标项目里找 Key；运行产物
+（sessions/logs/snapshots/workspace）创建在目标项目内，建议加入其 .gitignore。
+
 ## 工作原理
 
 ```

@@ -11,6 +11,7 @@
   python team.py            # 交互模式
 """
 import json
+import os
 import shutil
 import sys
 import threading
@@ -271,6 +272,15 @@ class TeamAgent:
 
 def main():
     argv = sys.argv[1:]
+    if argv and argv[0] in ("-C", "--cd"):           # 切到目标项目文件夹工作
+        if len(argv) < 2:
+            sys.exit("-C/--cd 需要一个文件夹路径")
+        target = Path(argv[1])
+        if not target.is_dir():
+            sys.exit(f"文件夹不存在: {target}")
+        os.chdir(target)
+        config._load_dotenv(".env")
+        argv = argv[2:]
     if argv and argv[0] == "--resume":
         try:
             team = TeamAgent.resume(argv[1] if len(argv) > 1 else None)
