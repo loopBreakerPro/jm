@@ -15,6 +15,7 @@
   - JSONL 步骤日志（journal.py，脱敏），控制台输出同样脱敏。
 """
 import json
+import re
 import sys
 import time
 import uuid
@@ -34,6 +35,8 @@ from tools import Toolset
 
 # 项目指令文件（按顺序取第一个存在的），类似 Claude Code 的 CLAUDE.md / Codex 的 AGENTS.md
 _INSTRUCTION_FILES = ("AGENTS.md", "agents.md", "CLAUDE.md", "PI.md")
+# 指令文本中"像文件路径"的引用（用于过时引用检测）
+_FILE_REF = re.compile(r"[A-Za-z0-9_\-\./\\]+\.(?:py|md|txt|json|toml|ya?ml|cfg|ini|ts|js|sh|bat|ps1)")
 
 
 def _project_instructions(root: Path) -> str:
@@ -41,8 +44,16 @@ def _project_instructions(root: Path) -> str:
         p = Path(root) / name
         if p.exists():
             text = p.read_text(encoding="utf-8", errors="replace")[:8000]
+            # 知识腐蚀检测：指令引用了不存在的文件 → 注入过时警示，防止模型
+            # 对着不存在的文件自信地编内容（RAG"深度腐蚀"的本地版）
+            missing = sorted({m for m in _FILE_REF.findall(text)
+                              if m != name and not (Path(root) / m).exists()})
+            stale_note = (""
+                          if not missing else
+                          "\n\n⚠ 知识过时警示：以下被引用的文件不存在，相关指令可能已过期，"
+                          "以其为准前先用工具核实：" + ", ".join(missing[:5]))
             return (f"\n\n# 项目指令（来自 {name}；遵循其中约束，"
-                    f"若与安全规则冲突，以安全规则为准）\n{text}")
+                    f"若与安全规则冲突，以安全规则为准）\n{text}{stale_note}")
     return ""
 
 SYSTEM_PROMPT = """你是一个在项目目录中工作的编程智能体，工作流程：

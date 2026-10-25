@@ -596,18 +596,24 @@ class Toolset:
             self.successful_cmds += 1
         out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
         result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
-        if p.returncode == 0 and _FAKE_OK.search(out_full):
+        fake_ok = bool(p.returncode == 0 and _FAKE_OK.search(out_full))
+        if fake_ok:
             result += ("\n⚠ 疑似假成功：退出码为 0，但输出含错误特征"
                        "（HTTP 200/退出码 0 不等于业务成功），请核实业务结果")
         prev, n = self._cmd_streak or (None, 0)
         self._cmd_streak = (cmd, n + 1) if prev == cmd else (cmd, 1)
-        if self._cmd_streak[1] >= 3:
-            result += (f"\n⚠ 幂等警示：该命令已连续执行 {self._cmd_streak[1]} 次。"
+        streak = self._cmd_streak[1] if self._cmd_streak[1] >= 3 else 0
+        if streak:
+            result += (f"\n⚠ 幂等警示：该命令已连续执行 {streak} 次。"
                        f"若含副作用（写入/删除/发送），请确认不是重复执行")
         outcome = ("ok" if p.returncode == 0
                    else ("env" if _ENV_ERR.search(out_full) else "code"))
-        journal.log_event(self.name, "cmd", cmd=cmd[:200],
-                          exit_code=p.returncode, result=outcome)
+        cmd_event = {"cmd": cmd[:200], "exit_code": p.returncode, "result": outcome}
+        if fake_ok:
+            cmd_event["fake_ok"] = True                 # 过程级失败信号，供 analyze 聚合
+        if streak:
+            cmd_event["streak"] = streak
+        journal.log_event(self.name, "cmd", **cmd_event)
         if job is not None:
             try:
                 _win_kernel32().CloseHandle(job)   # 关闭 Job：残留后台子进程一并清理
