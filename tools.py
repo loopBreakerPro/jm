@@ -79,6 +79,11 @@ _URL_RE = re.compile(r"https?://([^/\s'\"<>]+)")
 _SENSITIVE_ENV = re.compile(r"(?i)(api.?key|secret|token|passwd|password"
                             r"|credential|private.?key)")
 
+# shell 输出重定向目标（> / >>，含无空格形式如 echo x>f）：越界拒绝、界内先快照，
+# 堵住绕过路径沙箱和快照的通道
+_REDIRECT_RE = re.compile(r">{1,2}\s*([^\s|&<>()\"']+)")
+_DEVICE_NAMES = {"NUL", "CON", "PRN", "AUX", "LPT1"}
+
 
 def _child_env():
     """构造子进程环境：剔除名称含密钥特征的变量（ENV_ALLOW 可显式豁免）。"""
@@ -111,6 +116,7 @@ REFUSAL_MARKERS = (
     "已被外部修改",                # mtime 冲突：安全拒绝，防止覆盖他人改动
     "受保护路径",                   # .git/sessions/logs/自身源码：不可变事实，禁止改写
     "凭据文件",                     # .env：读写都拦，防 API Key 进上下文
+    "重定向目标越界",               # shell 重定向写出根目录：路径沙箱拒绝
     "路径越界",
 )
 
@@ -487,12 +493,33 @@ class Toolset:
             note = f"\n⚠ 新增内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
         return f"已修改 {p}{note}"
 
+    def _guard_redirects(self, cmd: str):
+        """shell 重定向目标：写出根目录的拒绝；界内目标执行前先快照（含新建，
+        --undo 可回滚 shell 写入）。返回拒绝消息或 None。"""
+        for m in _REDIRECT_RE.finditer(cmd):
+            t = m.group(1).strip('"')
+            if not t or t.upper() in _DEVICE_NAMES:
+                continue
+            tp = Path(t)
+            tp = (self.root / tp).resolve() if not tp.is_absolute() else tp.resolve()
+            if tp != self.root and self.root not in tp.parents:
+                return (f"已拦截：重定向目标越界（{self.name} 只能在 {self.root} "
+                        f"内写文件）: {t}")
+            if tp != self.root:
+                snapshot.save(self.root, tp.relative_to(self.root).as_posix(),
+                              tp.read_bytes() if (tp.exists() and tp.is_file()) else None)
+        return None
+
     def run_command(self, cmd: str, timeout: int = 120) -> str:
         """在根目录执行 shell 命令。独立进程组运行，超时杀整个进程树。"""
         cmd = cmd.strip()
         self.cmd_attempts += 1
         timeout = min(max(5, int(timeout or 120)), 600)   # 钳制到 [5, 600] 秒
         guard = self._network_guard(cmd)
+        if guard:
+            journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+            return guard
+        guard = self._guard_redirects(cmd)
         if guard:
             journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
             return guard

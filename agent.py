@@ -107,9 +107,9 @@ class CodingAgent:
         self.registry, self.schemas = self.toolset.build()
         self.name = name
         self.model = model or config.MODEL      # 模型分级：总代理可配 PLANNER_MODEL
-        base = SYSTEM_PROMPT if system_prompt is None else system_prompt
+        self._system_base = SYSTEM_PROMPT if system_prompt is None else system_prompt
         self.messages = [{"role": "system",
-                          "content": base + _project_instructions(self.toolset.root)}]
+                          "content": self._system_base + _project_instructions(self.toolset.root)}]
         self._mcp_clients = self._load_mcp()
         self.session_file = None
         if config.SESSION_AUTOSAVE:
@@ -195,9 +195,18 @@ class CodingAgent:
                     delay = min(delay * 2, 30)
         raise last
 
+    def _refresh_system_prompt(self):
+        """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
+        会话中途的修改也能生效（字符串不变则不动，不影响上下文缓存）。"""
+        new = self._system_base + _project_instructions(self.toolset.root)
+        if self.messages and self.messages[0].get("role") == "system" \
+                and self.messages[0]["content"] != new:
+            self.messages[0]["content"] = new
+
     def run(self, task: str, max_turns: int = None):
         """执行任务直到模型给出纯文本总结；返回总结文本（中止/达上限则返回 None）。"""
         max_turns = max_turns or config.MAX_TURNS
+        self._refresh_system_prompt()
         self.messages.append({"role": "user", "content": task})
         self._persist(self.messages[-1])
         journal.log_event(self.name, "run_start", task=task[:200])

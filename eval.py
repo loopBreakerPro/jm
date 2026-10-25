@@ -27,6 +27,9 @@ MAX_TURNS = 15
 
 def run_task(task_dir: Path) -> bool:
     spec = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    # 同一任务只保留最近 2 次运行目录，避免 evals/runs 无限累积
+    for old in sorted(RUNS.glob(f"{task_dir.name}-*"))[:-2]:
+        shutil.rmtree(old, ignore_errors=True)
     ws = RUNS / f"{task_dir.name}-{time.strftime('%Y%m%d-%H%M%S')}"
     ws.mkdir(parents=True, exist_ok=True)
     for name, content in (spec.get("setup") or {}).items():
