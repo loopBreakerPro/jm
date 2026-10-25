@@ -669,7 +669,6 @@ HTML = """<!DOCTYPE html>
   <b>pi · 编码智能体</b><span class="v" id="ver"></span>
   <select id="mode"><option value="agent">单智能体</option><option value="team">团队</option></select>
   <button onclick="checkUpdate()">检查更新</button>
-  <span id="folder" title=""></span>
 </header>
 <div id="main">
   <div id="side">
@@ -794,8 +793,6 @@ async function pick(){
   const r = await pywebview.api.pick_folder();
   if(r.error){ add(['[打开项目失败] ' + r.error]); return; }
   if(!r.path) return;
-  document.getElementById('folder').textContent = r.path;
-  document.getElementById('folder').title = r.path;
   add(['[已打开项目] ' + r.path]);
   selected = r.path; expanded.add(r.path);
   refreshProjects();
@@ -803,7 +800,6 @@ async function pick(){
 async function selectProject(p){
   selected = p.path; expanded.add(p.path);
   const r = await pywebview.api.select_project(p.path);
-  document.getElementById('folder').textContent = p.path;
   log.innerHTML = '';
   if(r.ok && r.trust === 'unknown'){
     const yes = confirm('首次在此项目使用 pi。信任「' + p.name + '」吗？其 AGENTS.md 等指令文件将注入系统提示词（可能影响智能体行为）。');
@@ -894,7 +890,6 @@ function hideForm(){
 async function renderProvs(){
   const list = await pywebview.api.list_providers();
   const box = document.getElementById('provs'); box.innerHTML = '';
-  document.getElementById('folder').title = document.getElementById('folder').textContent;
   if(!list.length){
     box.innerHTML = '<div class="hint">还没有提供商——点下方添加，或把 .env 放到本程序同目录。</div>';
   }
@@ -989,7 +984,6 @@ async function refreshProjects(){
     selected = projects[0].path;
     expanded.add(selected);
     await pywebview.api.select_project(selected);
-    document.getElementById('folder').textContent = selected;
   }
   const box = document.getElementById('proj'); box.innerHTML = '';
   if(!projects.length) return;
