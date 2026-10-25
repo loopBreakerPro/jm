@@ -595,7 +595,7 @@ class Api:
         每次工具调用带结果、多模态图片显示占位。"""
         lines = []
         pending = {}                         # tool_call_id -> 工具名
-        limit = 420                          # 单条消息预览的字符上限
+        limit = 3000                         # 单条消息预览的字符上限（浏览历史用）
 
         def emit(label, text, extra_limit=None):
             text = (text or "").strip()
@@ -605,7 +605,7 @@ class Api:
             segs, total = [], 0
             for ln in text.splitlines():
                 if total + len(ln) > cap_n:
-                    segs.append(ln[:max(0, cap_n - total)] + " …(截断)")
+                    segs.append(ln[:max(0, cap_n - total)] + " …（后续省略）")
                     break
                 segs.append(ln)
                 total += len(ln)
@@ -648,7 +648,7 @@ class Api:
                         name = pending.get(m.get("tool_call_id"), "工具")
                         body = str(m.get("content") or "").strip()
                         body = body.replace("\n", " ⏎ ") if body else "（空）"
-                        emit("    └ [" + name + "] ", body, 180)
+                        emit("    └ [" + name + "] ", body, 600)
         except OSError:
             pass
         return lines[-cap:]
@@ -803,6 +803,10 @@ HTML = """<!DOCTYPE html>
   #input, .s-item .t, .prov .nm { user-select:text; -webkit-user-select:text; }
   #log .in { color:var(--acc); } #log .err { color:var(--warn); }
   #log .stream { color:var(--fg); }
+  #log .t-call { color:#7c5cff; }
+  #log .t-result { color:var(--dim); }
+  #log .t-user { color:var(--acc); font-weight:600; }
+  #log .t-assist { color:var(--fg); }
   #log .toolcall { margin:1px 0; }
   #log .toolcall summary { color:var(--dim); cursor:pointer; list-style:none;
                            font-size:12px; padding:1px 0; }
@@ -876,6 +880,11 @@ HTML = """<!DOCTYPE html>
          margin-bottom:8px; font-size:12px; }
   .chg .ph { display:flex; justify-content:space-between; color:var(--fg); }
   .chg .ph small { color:var(--dim); }
+  .chg pre.diff { padding:4px 0; }
+  .chg .d-add { background:#e6ffec; color:#116329; }
+  .chg .d-del { background:#ffebe9; color:#a40e26; }
+  .chg .d-hunk { background:#f1f3f5; color:#57606a; }
+  .chg .d-file { color:var(--dim); }
   .chg pre { margin:6px 0 0; background:var(--bg); padding:6px 8px; border-radius:6px;
              font:11px/1.5 Consolas,monospace; white-space:pre-wrap; word-break:break-all;
              max-height:160px; overflow-y:auto; }
@@ -1052,6 +1061,10 @@ function handleLine(l){
   }
   const d = document.createElement('div');
   if(l.indexOf('> ') === 0){ d.className = 'in'; lastUserEl = d; }
+  else if(l.indexOf('[调用]') === 0) d.className = 't-call';
+  else if(l.indexOf('    └') === 0) d.className = 't-result';
+  else if(l.indexOf('[用户]') === 0) d.className = 't-user';
+  else if(l.indexOf('[助手]') === 0) d.className = 't-assist';
   log.appendChild(d); d.textContent = l;
 }
 function add(lines){
@@ -1361,6 +1374,24 @@ async function toggleSandbox(){
   await refreshSandbox();
   add(['[沙箱] ' + (sandboxOn ? '已开启：新会话的引擎将在容器内运行' : '已关闭：引擎直接在宿主机运行')]);
 }
+function renderDiffLines(container, text){
+  container.textContent = '';
+  const lines = text.split(String.fromCharCode(10));
+  for(const line of lines){
+    const row = document.createElement('div');
+    if(line.indexOf('+++') === 0 || line.indexOf('---') === 0){
+      row.className = 'd-file';
+    } else if(line.indexOf('@@') === 0){
+      row.className = 'd-hunk';
+    } else if(line.charAt(0) === '+'){
+      row.className = 'd-add';
+    } else if(line.charAt(0) === '-'){
+      row.className = 'd-del';
+    }
+    row.textContent = line.length ? line : ' ';
+    container.appendChild(row);
+  }
+}
 async function showChanges(){
   const list = await pywebview.api.run_changes();
   const box = document.getElementById('chglist'); box.innerHTML = '';
@@ -1372,7 +1403,9 @@ async function showChanges(){
     d.innerHTML = '<div class="ph"><b></b><small></small></div><pre></pre>';
     d.querySelector('b').textContent = e.path;
     d.querySelector('small').textContent = e.agent;
-    d.querySelector('pre').textContent = e.diff || '（无 diff）';
+    const pre = d.querySelector('pre');
+    pre.className = 'diff';
+    renderDiffLines(pre, e.diff || '（无 diff）');
     box.appendChild(d);
   }
   document.getElementById('chgs').style.display = 'flex';

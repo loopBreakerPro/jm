@@ -121,3 +121,24 @@ def test_changes_modal_has_all_close_paths():
     assert "_chgsEl.addEventListener('click'" in h
     # Esc 统一关闭最上层弹层
     assert "closeTopOverlay" in h and "anyOverlayOpen" in h
+
+
+def test_diff_lines_are_color_coded():
+    """改动面板：新增/删除/hunk 三类行必须分别着色（曾同色难辨）。"""
+    import app as A
+    h = A.HTML
+    for cls in (".d-add", ".d-del", ".d-hunk", ".d-file"):
+        assert cls in h
+    assert "renderDiffLines" in h
+    # 绿色/红色语义（浅底深字，便于区分）
+    assert "#e6ffec" in h and "#ffebe9" in h
+
+
+def test_transcript_lines_are_role_colored():
+    import app as A
+    h = A.HTML
+    for cls in (".t-user", ".t-assist", ".t-call", ".t-result"):
+        assert cls in h
+    # 转写不再用 420 字符的激进截断
+    src = open(A.__file__, encoding="utf-8").read()
+    assert "limit = 3000" in src
