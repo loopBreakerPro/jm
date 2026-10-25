@@ -269,6 +269,15 @@ class TeamAgent:
         team._get_coordinator()       # 触发记忆注入
         return team
 
+    def close(self):
+        """清理总代理与所有子代理（含各自拉起的 MCP 子进程，防泄漏）。"""
+        for agent in [self._coordinator, *self.workers.values()]:
+            if agent is not None:
+                try:
+                    agent.close()
+                except Exception:
+                    pass
+
 
 def main():
     argv = sys.argv[1:]
@@ -297,14 +306,17 @@ def main():
         print(f"多智能体团队已启动（1 总代理[模型: {config.PLANNER_MODEL}] + "
               f"按需创建的子代理[模型: {config.MODEL}]，上限 {config.NUM_WORKERS} 个）")
         print("输入任务开始，输入 exit 退出。")
-        while True:
-            try:
-                task = input("\n任务> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                break
-            if not task or task.lower() in ("exit", "quit"):
-                break
-            team.run(task)
+        try:
+            while True:
+                try:
+                    task = input("\n任务> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not task or task.lower() in ("exit", "quit"):
+                    break
+                team.run(task)
+        finally:
+            team.close()              # 清理各代理的 MCP 子进程
 
 
 if __name__ == "__main__":

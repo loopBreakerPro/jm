@@ -36,31 +36,32 @@ def write_meta(fp: Path, name: str, forked_from=None, model=None) -> None:
 
 
 def load_session(path):
-    """读取会话文件，返回 (meta, messages)。版本不兼容或结构非法则抛 ValueError。"""
+    """读取会话文件，返回 (meta, messages)。版本不兼容或结构非法则抛 ValueError。
+    末行若不是合法 JSON（崩溃残留的半行），忽略并告警而不是拒绝整份会话。"""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"会话文件不存在: {path}")
     meta, messages = None, []
-    with open(path, encoding="utf-8") as f:
-        for n, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                raise ValueError(f"第 {n} 行不是合法 JSON，文件可能损坏: {path}")
-            if n == 1 or event.get("type") == "meta":
-                if meta is not None:
-                    raise ValueError(f"多处 meta 行: {path}")
-                if event.get("v") != VERSION:
-                    raise ValueError(f"会话版本不兼容（文件 v={event.get('v')}，"
-                                     f"当前 v={VERSION}），拒绝加载: {path}")
-                meta = event
-            elif event.get("type") == "msg":
-                messages.append(event["msg"])
-            else:
-                raise ValueError(f"未知事件类型 {event.get('type')!r}: {path} 第 {n} 行")
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    for n, line in enumerate(lines, 1):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            if n == len(lines):
+                print(f"  [session] 末行不完整（疑似崩溃残留），已忽略: {path}")
+                break
+            raise ValueError(f"第 {n} 行不是合法 JSON，文件可能损坏: {path}")
+        if event.get("type") == "meta":
+            if meta is not None:
+                raise ValueError(f"多处 meta 行: {path}")
+            if event.get("v") != VERSION:
+                raise ValueError(f"会话版本不兼容（文件 v={event.get('v')}，"
+                                 f"当前 v={VERSION}），拒绝加载: {path}")
+            meta = event
+        elif event.get("type") == "msg":
+            messages.append(event["msg"])
+        else:
+            raise ValueError(f"未知事件类型 {event.get('type')!r}: {path} 第 {n} 行")
     if meta is None:
         raise ValueError(f"缺少 meta 首行: {path}")
     validate_structure(messages)     # 重放前先校验 tool_call 配对完整

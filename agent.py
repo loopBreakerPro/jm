@@ -152,8 +152,8 @@ class CodingAgent:
         props = schema.get("properties") or {}
 
         def _call(**kwargs):
-            return redact(client.call(tool["name"],
-                                      {k: v for k, v in kwargs.items() if k in props}))
+            return redact(strip_surrogates(
+                client.call(tool["name"], {k: v for k, v in kwargs.items() if k in props})))
 
         self.registry[fname] = (tool.get("description") or f"MCP 工具 {tool['name']}",
                                 {k: {"type": v.get("type", "string")} for k, v in props.items()},

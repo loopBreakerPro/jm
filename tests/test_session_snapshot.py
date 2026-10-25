@@ -30,7 +30,9 @@ def test_session_version_and_corrupt(config_module, tmp_path):
                    encoding="utf-8")
     with pytest.raises(ValueError, match="版本不兼容"):
         session.load_session(bad)
-    bad.write_text('{"v": 1, "type": "meta", "name": "x"}\nnot-json\n', encoding="utf-8")
+    bad.write_text('{"v": 1, "type": "meta", "name": "x"}\nnot-json\n'
+                   '{"type": "msg", "msg": {"role": "user", "content": "hi"}}\n',
+                   encoding="utf-8")
     with pytest.raises(ValueError, match="合法 JSON"):
         session.load_session(bad)
 
