@@ -256,10 +256,15 @@ HTML = """<!DOCTYPE html>
 </div>
 <script>
 let awaiting = false;
+let stick = true;                              // 用户是否贴着底部（决定是否自动滚动）
 const log = document.getElementById('log');
-function add(lines){ for(const l of lines){ const d=document.createElement('div');
+log.addEventListener('scroll', ()=>{
+  stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+});
+function add(lines){ if(!lines.length) return;
+  for(const l of lines){ const d=document.createElement('div');
   if(l.startsWith('> ')) d.className='in'; log.appendChild(d); d.textContent=l; }
-  log.scrollTop = log.scrollHeight; }
+  if(stick) log.scrollTop = log.scrollHeight; }   // 上滑阅读历史时不拽回底部
 function setStatus(r){ const s=document.getElementById('status');
   s.textContent = awaiting?'待审批':(r?'运行中':'空闲'); s.className = r?'run':''; }
 async function tick(){ try{ const r = await pywebview.api.poll();
@@ -268,6 +273,7 @@ async function tick(){ try{ const r = await pywebview.api.poll();
   }catch(e){} }
 async function send(){ const t = document.getElementById('input');
   const text = t.value.trim(); if(!text) return;
+  stick = true;                                // 自己发言时回到最新
   if(!awaiting){ await pywebview.api.ensure(document.getElementById('mode').value); }
   await pywebview.api.send(text); t.value=''; tick(); }
 async function answer(c){ await pywebview.api.send(c); }
