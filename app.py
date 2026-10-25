@@ -35,6 +35,18 @@ except Exception:
 _APPROVAL_MARK = "[y/N]"
 
 
+def _rel_time(ts: float) -> str:
+    """相对时间：刚刚 / N分钟 / N小时 / N天（参考主流客户端的会话时间显示）。"""
+    d = time.time() - ts
+    if d < 60:
+        return "刚刚"
+    if d < 3600:
+        return f"{int(d // 60)}分钟"
+    if d < 86400:
+        return f"{int(d // 3600)}小时"
+    return f"{int(d // 86400)}天"
+
+
 class AgentProcess:
     """以子进程方式驱动 CLI 引擎；流式收集输出行，识别审批提示。"""
 
@@ -136,7 +148,63 @@ class Api:
         paths = webview.create_file_dialog(webview.FOLDER_DIALOG)
         if paths:
             self.workdir = Path(paths[0])
+            self._registry_add(str(self.workdir))   # 记住项目，侧栏可来回切换
         return str(self.workdir)
+
+    # ---- 工作区注册表（多项目，持久化在 exe 旁）----
+    def _registry_file(self):
+        return BASE_DIR / "workspaces.json"
+
+    def _load_registry(self):
+        f = self._registry_file()
+        if f.exists():
+            try:
+                return [p for p in json.loads(f.read_text(encoding="utf-8")).get("projects", [])
+                        if Path(p).is_dir()]
+            except Exception:
+                return []
+        return []
+
+    def _save_registry(self, projects):
+        try:
+            self._registry_file().write_text(
+                json.dumps({"projects": projects}, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _registry_add(self, path):
+        projects = [p for p in self._load_registry() if p != path]
+        projects.insert(0, path)
+        self._save_registry(projects[:20])
+
+    def list_projects(self):
+        """注册的项目列表：名称、会话数、最近活动（相对时间）。"""
+        projects = self._load_registry()
+        if not projects:                     # 首次使用：注册当前目录
+            projects = [str(self.workdir)]
+            self._save_registry(projects)
+        out = []
+        for p in projects:
+            d = Path(p) / "sessions"
+            files = (sorted(d.glob("session-*.jsonl"),
+                            key=lambda x: x.stat().st_mtime, reverse=True)
+                     if d.exists() else [])
+            out.append({"path": p, "name": Path(p).name or p, "sessions": len(files),
+                        "last": _rel_time(files[0].stat().st_mtime) if files else "—"})
+        return out
+
+    def select_project(self, path):
+        if Path(path).is_dir():
+            self.workdir = Path(path)
+            self.new_session()               # 切项目即断开当前引擎，防串目录
+            return {"ok": True}
+        return {"ok": False}
+
+    def remove_project(self, path):
+        self._save_registry([p for p in self._load_registry() if p != path])
+        if str(self.workdir) == path:
+            self.workdir = BASE_DIR
+        return {"ok": True}
 
     def workdir_info(self):
         return {"path": str(self.workdir)}
@@ -166,19 +234,36 @@ class Api:
 
     # ---- 会话管理 ----
     def list_sessions(self):
-        """列出工作目录下的历史会话（最新在前）。"""
+        """当前工作目录的历史会话（最新在前），标题取首条用户任务。"""
         d = self.workdir / "sessions"
         out = []
         if d.exists():
-            for f in sorted(d.glob("session-*.jsonl"),
-                            key=lambda p: p.stat().st_mtime, reverse=True)[:30]:
+            files = sorted(d.glob("session-*.jsonl"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)[:30]
+            for f in files:
                 try:
-                    meta = json.loads(f.read_text(encoding="utf-8").splitlines()[0])
-                    n_lines = sum(1 for _ in open(f, encoding="utf-8"))
-                    out.append({"file": str(f), "name": meta.get("name", "agent"),
-                                "model": meta.get("model") or "", "lines": n_lines,
-                                "mtime": time.strftime("%m-%d %H:%M",
-                                                       time.localtime(f.stat().st_mtime))})
+                    meta, title = {}, ""
+                    with open(f, encoding="utf-8") as fh:
+                        for i, line in enumerate(fh):
+                            try:
+                                ev = json.loads(line)
+                            except ValueError:
+                                continue
+                            if ev.get("type") == "meta":
+                                meta = ev
+                            m = ev.get("msg") or {}
+                            if m.get("role") == "user" and m.get("content"):
+                                first = m["content"].strip().splitlines()
+                                if first and not first[0].startswith("("):
+                                    title = first[0][:26]
+                                    break
+                            if i > 60:
+                                break
+                    out.append({"file": str(f),
+                                "title": title or "（无任务文本）",
+                                "model": meta.get("model") or "",
+                                "mtime": f.stat().st_mtime,
+                                "rel": _rel_time(f.stat().st_mtime)})
                 except Exception:
                     continue
         return out
@@ -247,61 +332,77 @@ class Api:
 HTML = """<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <style>
-  :root { --bg:#101418; --panel:#171d24; --line:#232c36; --fg:#d7dee7; --dim:#8b98a5;
-          --acc:#4da3ff; --warn:#ffb454; --ok:#7ee787; }
+  :root { --bg:#f6f7f9; --panel:#ffffff; --side:#f0f1f4; --line:#e4e7ea; --fg:#24292f;
+          --dim:#8b949e; --acc:#2f6fed; --warn:#b45309; --ok:#1a7f37; --hover:#e8eaee;
+          --sel:#dfe7f8; }
   * { box-sizing:border-box; margin:0; }
   body { background:var(--bg); color:var(--fg);
          font-family:"Segoe UI","Microsoft YaHei",sans-serif; height:100vh;
          display:flex; flex-direction:column; }
-  header { display:flex; align-items:center; gap:10px; padding:10px 14px;
+  header { display:flex; align-items:center; gap:10px; padding:9px 14px;
            background:var(--panel); border-bottom:1px solid var(--line); }
-  header b { font-size:15px; } .v { color:var(--dim); font-size:12px; }
-  select,button { background:#1d2630; color:var(--fg); border:1px solid var(--line);
-                  border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
-  button:hover { border-color:var(--acc); }
+  header b { font-size:14.5px; } .v { color:var(--dim); font-size:12px; }
+  select,button { background:#fff; color:var(--fg); border:1px solid var(--line);
+                  border-radius:6px; padding:5px 11px; cursor:pointer; font-size:13px; }
+  button:hover { border-color:var(--acc); color:var(--acc); }
   #main { flex:1; display:flex; overflow:hidden; }
-  #side { width:210px; background:var(--panel); border-right:1px solid var(--line);
+  #side { width:235px; background:var(--side); border-right:1px solid var(--line);
           display:flex; flex-direction:column; }
   #side .hd { display:flex; align-items:center; justify-content:space-between;
-              padding:8px 10px; border-bottom:1px solid var(--line); font-size:12.5px; }
-  #side .hd button { padding:3px 8px; font-size:12px; }
-  #sess { flex:1; overflow-y:auto; }
-  .s-item { padding:7px 10px; border-bottom:1px solid var(--line); cursor:pointer;
-            font-size:12px; }
-  .s-item:hover { background:#1d2630; }
-  .s-item .t { color:var(--fg); overflow:hidden; text-overflow:ellipsis;
-               white-space:nowrap; }
-  .s-item .m { color:var(--dim); font-size:11px; margin-top:2px; }
+              padding:10px 12px 6px; font-size:12.5px; color:var(--dim); }
+  #side .hd button { padding:2px 9px; font-size:12px; }
+  #proj { flex:1; overflow-y:auto; padding-bottom:12px; }
+  .p-item { display:flex; align-items:center; gap:6px; padding:7px 10px 7px 8px;
+            cursor:pointer; font-size:13px; user-select:none; }
+  .p-item:hover { background:var(--hover); }
+  .p-item.sel { background:var(--sel); }
+  .p-item .tw { width:12px; color:var(--dim); font-size:10px; flex:none; }
+  .p-item .ic { flex:none; }
+  .p-item .pn { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .p-item .cnt { color:var(--dim); font-size:11px; flex:none; }
+  .p-item .rm { display:none; color:var(--dim); font-size:11px; padding:0 3px; }
+  .p-item:hover .rm { display:inline; }
+  .p-item .rm:hover { color:#cf222e; }
+  .s-item { display:flex; align-items:center; justify-content:space-between; gap:6px;
+            padding:6px 10px 6px 30px; cursor:pointer; font-size:12.5px;
+            color:#3a4350; }
+  .s-item:hover { background:var(--hover); }
+  .s-item .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .s-item .r { color:var(--dim); font-size:11px; flex:none; }
+  .more { padding:6px 30px; font-size:12px; color:var(--acc); cursor:pointer; }
+  .more:hover { text-decoration:underline; }
+  #empty { padding:14px 12px; font-size:12px; color:var(--dim); line-height:1.7; }
   #chat { flex:1; display:flex; flex-direction:column; overflow:hidden; }
-  #folder { color:var(--dim); font-size:12px; flex:1; overflow:hidden;
-            text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left;}
-  #log { flex:1; overflow-y:auto; padding:12px 14px; font:12.5px/1.65 Consolas,monospace;
-         white-space:pre-wrap; word-break:break-all; }
+  #log { flex:1; overflow-y:auto; padding:14px 16px; font:12.5px/1.7 Consolas,monospace;
+         white-space:pre-wrap; word-break:break-all; background:var(--bg); }
   #log .in { color:var(--acc); } #log .err { color:var(--warn); }
   #bar { display:flex; gap:8px; padding:10px 14px; background:var(--panel);
          border-top:1px solid var(--line); align-items:center; }
   #status { font-size:12px; color:var(--dim); min-width:70px; }
   #status.run { color:var(--ok); }
-  #input { flex:1; background:#0d1117; color:var(--fg); border:1px solid var(--line);
+  #input { flex:1; background:#fff; color:var(--fg); border:1px solid var(--line);
            border-radius:8px; padding:9px 12px; font-size:13.5px; resize:none;
            height:42px; }
-  #approve { display:none; gap:8px; padding:8px 14px; background:#2a2113;
-             border-top:1px solid #5a4a1f; align-items:center; }
+  #input:focus { outline:none; border-color:var(--acc); }
+  #approve { display:none; gap:8px; padding:9px 14px; background:#fdf3e0;
+             border-top:1px solid #ecd9b0; align-items:center; }
   #approve span { color:var(--warn); font-size:13px; flex:1; }
   #approve button.y { border-color:var(--ok); color:var(--ok); }
-  #approve button.n { border-color:#ff7b72; color:#ff7b72; }
+  #approve button.n { border-color:#cf222e; color:#cf222e; }
 </style></head><body>
 <header>
   <b>pi · 编码智能体</b><span class="v" id="ver"></span>
   <select id="mode"><option value="agent">单智能体</option><option value="team">团队</option></select>
-  <button onclick="pick()">选择文件夹</button>
   <button onclick="checkUpdate()">检查更新</button>
   <span id="folder" title=""></span>
 </header>
 <div id="main">
   <div id="side">
-    <div class="hd"><span>历史会话</span><button onclick="newSess()">＋新会话</button></div>
-    <div id="sess"></div>
+    <div class="hd"><span>工作区</span><button onclick="pick()">＋ 打开项目</button></div>
+    <div id="proj">
+      <div id="empty">点击「＋ 打开项目」添加你的项目文件夹；<br><br>
+        每个项目有自己的会话历史，点击会话即可带着上下文继续。</div>
+    </div>
   </div>
   <div id="chat">
     <div id="log"></div>
@@ -318,7 +419,10 @@ HTML = """<!DOCTYPE html>
 </div>
 <script>
 let awaiting = false;
-let stick = true;                              // 用户是否贴着底部（决定是否自动滚动）
+let stick = true;
+let projects = [], selected = null;
+let expanded = new Set(), showAll = new Set();
+const PREVIEW = 5;
 const log = document.getElementById('log');
 log.addEventListener('scroll', ()=>{
   stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
@@ -326,7 +430,7 @@ log.addEventListener('scroll', ()=>{
 function add(lines){ if(!lines.length) return;
   for(const l of lines){ const d=document.createElement('div');
   if(l.startsWith('> ')) d.className='in'; log.appendChild(d); d.textContent=l; }
-  if(stick) log.scrollTop = log.scrollHeight; }   // 上滑阅读历史时不拽回底部
+  if(stick) log.scrollTop = log.scrollHeight; }
 function setStatus(r){ const s=document.getElementById('status');
   s.textContent = awaiting?'待审批':(r?'运行中':'空闲'); s.className = r?'run':''; }
 async function tick(){ try{ const r = await pywebview.api.poll();
@@ -335,21 +439,32 @@ async function tick(){ try{ const r = await pywebview.api.poll();
   }catch(e){} }
 async function send(){ const t = document.getElementById('input');
   const text = t.value.trim(); if(!text) return;
-  stick = true;                                // 自己发言时回到最新
+  stick = true;
   if(!awaiting){ await pywebview.api.ensure(document.getElementById('mode').value); }
   await pywebview.api.send(text); t.value=''; tick(); }
 async function answer(c){ await pywebview.api.send(c); }
-async function refreshSessions(){
-  const list = await pywebview.api.list_sessions();
-  const box = document.getElementById('sess'); box.innerHTML='';
-  for(const s of list){
-    const d = document.createElement('div'); d.className='s-item';
-    d.innerHTML = '<div class="t"></div><div class="m"></div>';
-    d.children[0].textContent = `${s.name} · ${s.lines}条`;
-    d.children[1].textContent = `${s.mtime} ${s.model}`;
-    d.onclick = ()=>loadSess(s.file);
-    box.appendChild(d);
-  }
+async function pick(){
+  const p = await pywebview.api.pick_folder();
+  document.getElementById('folder').textContent = p;
+  document.getElementById('folder').title = p;
+  add(['[已打开项目] ' + p]);
+  selected = p; expanded.add(p);
+  refreshProjects();
+}
+async function selectProject(p){
+  selected = p.path; expanded.add(p.path);
+  await pywebview.api.select_project(p.path);
+  document.getElementById('folder').textContent = p.path;
+  log.innerHTML='';
+  add(['[已切换到项目] ' + p.name]);
+  refreshProjects();
+}
+async function removeProject(p, ev){
+  ev.stopPropagation();
+  if(!confirm('从工作区列表移除「' + p.name + '」？（不会删除磁盘上的任何文件）')) return;
+  await pywebview.api.remove_project(p.path);
+  if(selected === p.path) selected = null;
+  refreshProjects();
 }
 async function loadSess(file){
   log.innerHTML=''; stick = true;
@@ -360,11 +475,58 @@ async function newSess(){
   await pywebview.api.new_session();
   log.innerHTML=''; stick = true;
   add(['[新会话] 引擎将在下一条任务发送时启动。']);
-  refreshSessions();
+  refreshProjects();
 }
-async function pick(){ const p = await pywebview.api.pick_folder();
-  document.getElementById('folder').textContent = p;
-  document.getElementById('folder').title = p; add(['[已切换工作目录] ' + p]); }
+async function refreshProjects(){
+  try{ projects = await pywebview.api.list_projects(); }catch(e){ return; }
+  if(!selected && projects.length){
+    selected = projects[0].path;
+    expanded.add(selected);
+    await pywebview.api.select_project(selected);
+    document.getElementById('folder').textContent = selected;
+  }
+  const box = document.getElementById('proj'); box.innerHTML='';
+  if(!projects.length) return;
+  for(const p of projects){
+    const row = document.createElement('div');
+    row.className = 'p-item' + (p.path===selected?' sel':'');
+    const open = expanded.has(p.path);
+    row.innerHTML = '<span class="tw">'+(open?'▾':'▸')+'</span>'
+      + '<span class="ic">'+(open?'📂':'📁')+'</span>'
+      + '<span class="pn"></span><span class="cnt"></span>'
+      + '<span class="rm" title="从列表移除">✕</span>';
+    row.children[2].textContent = p.name;
+    row.children[3].textContent = p.sessions || '';
+    row.onclick = ()=>selectProject(p);
+    row.children[4].onclick = (e)=>removeProject(p, e);
+    box.appendChild(row);
+    if(p.path===selected && open){
+      const ss = await pywebview.api.list_sessions();
+      const shown = showAll.has(p.path) ? ss : ss.slice(0, PREVIEW);
+      for(const s of shown){
+        const it = document.createElement('div'); it.className='s-item';
+        it.innerHTML = '<span class="t"></span><span class="r"></span>';
+        it.children[0].textContent = s.title;
+        it.children[1].textContent = s.rel;
+        it.title = s.title + '（' + s.model + '）';
+        it.onclick = ()=>loadSess(s.file);
+        box.appendChild(it);
+      }
+      if(ss.length > PREVIEW && !showAll.has(p.path)){
+        const more = document.createElement('div'); more.className='more';
+        more.textContent = '展开其余 ' + (ss.length - PREVIEW) + ' 个会话';
+        more.onclick = ()=>{ showAll.add(p.path); refreshProjects(); };
+        box.appendChild(more);
+      }
+      if(!ss.length){
+        const it = document.createElement('div'); it.className='s-item';
+        it.children? 0 : 0;
+        it.innerHTML = '<span class="t" style="color:var(--dim)">尚无会话——发送第一条任务吧</span>';
+        box.appendChild(it);
+      }
+    }
+  }
+}
 async function checkUpdate(){ const r = await pywebview.api.check_update();
   add(['[更新] ' + r.msg]);
   if(r.status==='update' && r.url){ if(confirm(r.msg + '\\n\\n前往下载页？')) window.open(r.url); } }
@@ -373,15 +535,12 @@ document.getElementById('input').addEventListener('keydown', e=>{
   if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
 window.addEventListener('pywebviewready', async ()=>{
   document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
-  const w = await pywebview.api.workdir_info();
-  document.getElementById('folder').textContent = w.path;
   const e = await pywebview.api.env_check();
   if(!e.has_key) add(['[配置缺失] 未找到 API_KEY：请把 .env 放到本程序同目录（'
     + e.base_dir + '），可从 .env.example 复制后填入密钥，然后重启本程序。']);
-  else add(['就绪。先"选择文件夹"定位到你的项目，然后输入任务。']);
   setInterval(tick, 400);
-  setInterval(refreshSessions, 3000);
-  refreshSessions();
+  setInterval(refreshProjects, 4000);
+  refreshProjects();
 });
 </script></body></html>"""
 
