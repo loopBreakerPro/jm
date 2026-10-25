@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 
-def _load_dotenv(path: str = ".env") -> None:
+def _load_dotenv(path) -> None:
     p = Path(path)
     if not p.exists():
         return
@@ -14,7 +14,10 @@ def _load_dotenv(path: str = ".env") -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-_load_dotenv()
+# 凭据/配置优先从 pi 安装目录读取（在任意项目文件夹启动也能找到 Key，不污染目标项目）；
+# 当前目录的 .env 只补充覆盖剩余未设置的项
+_load_dotenv(Path(__file__).resolve().parent / ".env")
+_load_dotenv(".env")
 
 # 默认指向智谱 GLM；换服务商只需在 .env 里改这三个变量（见 README.md）
 API_KEY = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")

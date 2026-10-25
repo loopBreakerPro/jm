@@ -15,6 +15,7 @@
   - JSONL 步骤日志（journal.py，脱敏），控制台输出同样脱敏。
 """
 import json
+import os
 import re
 import sys
 import time
@@ -354,6 +355,17 @@ class CodingAgent:
 
 def main():
     argv = sys.argv[1:]
+    # Codex 风格的 -C/--cd：切到目标项目文件夹工作（智能体根目录=该文件夹，
+    # 项目指令 AGENTS.md、.gitignore 等随目录生效）
+    if argv and argv[0] in ("-C", "--cd"):
+        if len(argv) < 2:
+            sys.exit("-C/--cd 需要一个文件夹路径")
+        target = Path(argv[1])
+        if not target.is_dir():
+            sys.exit(f"文件夹不存在: {target}")
+        os.chdir(target)
+        config._load_dotenv(".env")          # 目标项目的 .env 仅补充未设置的项
+        argv = argv[2:]
     if argv and argv[0] == "--undo":                 # 撤销最近 n 次工具写/改
         n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 1
         for line in snapshot.restore(Path.cwd(), n):
