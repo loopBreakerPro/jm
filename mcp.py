@@ -27,7 +27,7 @@ class McpClient:
         self._ids = itertools.count(1)
         self._request("initialize", {
             "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "pi", "version": "1.0"}})
+            "clientInfo": {"name": "jm", "version": "1.0"}})
         self._notify("notifications/initialized", {})
 
     # ---------- JSON-RPC 2.0 基础 ----------

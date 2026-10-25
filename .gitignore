@@ -30,4 +30,5 @@ trusted-projects.json
 workspaces.json
 settings.json
 reviews/
+.jm/
 .pi/

@@ -6,7 +6,7 @@ from pathlib import Path
 # 版本号：桌面版"检查更新"以此与 GitHub Releases 最新 tag 对比
 VERSION = "0.1.0"
 
-# pi 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）；定义见下方 dotenv 段
+# jm 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）；定义见下方 dotenv 段
 
 # 项目信任门：首次在新项目文件夹使用时确认是否信任（其 AGENTS.md 才会注入）。
 # 设 0 可整体关闭（全部视为已信任，不推荐）
@@ -32,7 +32,7 @@ THINK_SENTINEL = "@@PI-THINK@@"
 # 执行模式下"计划未完成"最多强推几次（有界，防死循环）
 PLAN_ENFORCE_NUDGES = int(os.environ.get("PLAN_ENFORCE_NUDGES", "3"))
 
-# 用户钩子（hooks.json）与权限规则（permissions.json），均放 pi 安装目录；
+# 用户钩子（hooks.json）与权限规则（permissions.json），均放 jm 安装目录；
 # 文件不存在时零开销。设 0 关闭对应层（内建防护不受影响）
 HOOKS_ENABLE = os.environ.get("HOOKS_ENABLE", "1") != "0"
 PERMISSIONS_ENABLE = os.environ.get("PERMISSIONS_ENABLE", "1") != "0"
@@ -76,7 +76,7 @@ def _load_dotenv(path) -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-# 凭据/配置优先从 pi 安装目录读取（在任意项目文件夹启动也能找到 Key，不污染目标项目；
+# 凭据/配置优先从 jm 安装目录读取（在任意项目文件夹启动也能找到 Key，不污染目标项目；
 # 打包成 exe 后随 exe 所在目录走）；当前目录的 .env 只补充覆盖剩余未设置的项
 _HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent
@@ -125,7 +125,7 @@ NET_ALLOW = [s.strip() for s in os.environ.get("NET_ALLOW", "").split(",") if s.
 ENV_ALLOW = [s.strip() for s in os.environ.get("ENV_ALLOW", "").split(",") if s.strip()]
 
 # 受保护路径：.env 读写全拦（凭据独立存储）；.git/sessions/logs 禁写（不可变事实）；
-# pi 自身源码禁写（防"改掉 tools.py 自我解除防护"），改造本体时设 PROTECT_SELF=0
+# jm 自身源码禁写（防"改掉 tools.py 自我解除防护"），改造本体时设 PROTECT_SELF=0
 PROTECT_SELF = os.environ.get("PROTECT_SELF", "1") != "0"
 
 # 命令内存上限（MB，0 = 不限制）；Windows 用 Job Object、POSIX 用 rlimit，失败优雅降级

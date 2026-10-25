@@ -9,7 +9,7 @@ PI = Path(__file__).resolve().parents[1]
 
 
 def test_config_loads_install_dir_env_from_any_cwd(tmp_path):
-    """在任意目录启动，凭据仍从 pi 安装目录的 .env 读取（找不到则回退 env 变量）。"""
+    """在任意目录启动，凭据仍从 jm 安装目录的 .env 读取（找不到则回退 env 变量）。"""
     code = ("import sys; sys.path.insert(0, r'%s'); import config; "
             "print('KEY_LOADED' if config.API_KEY else 'NO_KEY')" % PI)
     env = {k: v for k, v in os.environ.items() if k != "API_KEY"}

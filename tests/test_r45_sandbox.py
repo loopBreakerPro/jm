@@ -27,7 +27,7 @@ def test_run_command_has_isolation_flags(tmp_path):
     # 一次性容器 + 交互式 stdio（审批应答需要 stdin）
     assert "--rm" in joined and "run -i" in joined
     # 标记在容器内，避免递归再套沙箱
-    assert "PI_IN_SANDBOX=1" in joined
+    assert "JM_IN_SANDBOX=1" in joined
     assert cmd[-2:] == ["python", f"{sandbox.CONTAINER_APP}/agent.py"]
 
 
@@ -120,7 +120,7 @@ def test_dockerfile_copies_sources_and_drops_privileges():
     """镜像定义：非 root 用户运行 + 工作目录在挂载点。"""
     df = sandbox.DOCKERFILE.format(sources=" ".join(sandbox.ENGINE_SOURCES),
                                    workdir=sandbox.CONTAINER_WORKDIR)
-    assert "USER pi" in df
+    assert "USER jm" in df
     assert f"WORKDIR {sandbox.CONTAINER_WORKDIR}" in df
     assert "agent.py" in df
     for f in sandbox.ENGINE_SOURCES:            # 引擎依赖的模块都要进镜像

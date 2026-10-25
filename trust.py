@@ -69,7 +69,7 @@ def decide(root, interactive: bool = None) -> str:
             interactive = False
     if interactive:
         try:
-            ans = input(f"⚠ 首次在此项目使用 pi：信任「{Path(root).name}」吗？"
+            ans = input(f"⚠ 首次在此项目使用 jm：信任「{Path(root).name}」吗？"
                         f"其 AGENTS.md 等指令文件将注入系统提示词 [y/N] ").strip().lower()
             trusted = ans in ("y", "yes")
         except (EOFError, KeyboardInterrupt):

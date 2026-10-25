@@ -1,13 +1,13 @@
-"""pi 桌面版：pywebview 窗口驱动 CLI 引擎（agent.py / team.py 子进程），零改引擎。
+"""jm 桌面版：pywebview 窗口驱动 CLI 引擎（agent.py / team.py 子进程），零改引擎。
 
 用法:
   python app.py                      # 开发模式打开窗口
-  pi.exe                             # PyInstaller 打包后双击即用
-  pi.exe --pi-cli agent [args...]    # 内部：以 CLI 模式运行引擎（打包版子进程走这里）
+  jm.exe                             # PyInstaller 打包后双击即用
+  jm.exe --jm-cli agent [args...]    # 内部：以 CLI 模式运行引擎（打包版子进程走这里）
 
-打包（产物 dist/pi.exe，双击可用，无需装 Python）:
+打包（产物 dist/jm.exe，双击可用，无需装 Python）:
   pip install -r requirements-desktop.txt
-  pyinstaller --onefile --windowed --name pi app.py
+  pyinstaller --onefile --windowed --name jm app.py
 
 版本更新: config.VERSION 与 GitHub Releases 最新 tag 对比（窗口内"检查更新"）；
 发新版 = 提交代码后打 tag、构建新 exe、发布 Release。
@@ -69,7 +69,7 @@ class AgentProcess:
 
     def _argv(self):
         if getattr(sys, "frozen", False):
-            argv = [sys.executable, "--pi-cli", self.mode]
+            argv = [sys.executable, "--jm-cli", self.mode]
         else:
             argv = [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
         if self.plan_phase == "plan":
@@ -295,7 +295,7 @@ class Api:
         try:
             req = urllib.request.Request(
                 url, headers={"Authorization": f"Bearer {key}",
-                              "User-Agent": "pi", "Accept": "application/json"})
+                              "User-Agent": "jm", "Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
@@ -762,7 +762,7 @@ class Api:
         url = "https://api.github.com/repos/zzq-p/jm/releases/latest"
         for token in (None, self._github_token()):     # 匿名 → 本机凭据（私有仓库）
             try:
-                headers = {"User-Agent": "pi", "Accept": "application/vnd.github+json"}
+                headers = {"User-Agent": "jm", "Accept": "application/vnd.github+json"}
                 if token:
                     headers["Authorization"] = f"token {token}"
                 req = urllib.request.Request(url, headers=headers)
@@ -950,7 +950,7 @@ HTML = """<!DOCTYPE html>
              max-height:160px; overflow-y:auto; }
 </style></head><body>
 <header>
-  <b>pi · 编码智能体</b><span class="v" id="ver"></span>
+  <b>jm · 编码智能体</b><span class="v" id="ver"></span>
   <select id="mode"><option value="agent">单智能体</option><option value="team">团队</option></select>
   <button onclick="checkUpdate()">检查更新</button>
 </header>
@@ -1705,7 +1705,7 @@ window.addEventListener('pywebviewready', async function(){
 def run_window():
     import webview
     api = Api()
-    webview.create_window(f"pi · 编码智能体 v{config.VERSION}", html=HTML,
+    webview.create_window(f"jm · 编码智能体 v{config.VERSION}", html=HTML,
                           js_api=api, width=1100, height=780, min_size=(820, 560),
                           easy_drag=False)
     if os.environ.get("PI_AUTOCLOSE"):            # 烟雾测试：几秒后自动关窗
@@ -1725,8 +1725,8 @@ def main():
     # 三个流（含 stdin，GUI 管道输入的读取方）都必须强制 UTF-8（均有取证）
     config.force_utf8_stdio()
     argv = sys.argv[1:]
-    if "--pi-cli" in argv:                        # 打包版子进程入口
-        argv = [a for a in argv if a != "--pi-cli"]
+    if "--jm-cli" in argv or "--pi-cli" in argv:                        # 打包版子进程入口
+        argv = [a for a in argv if a not in ("--jm-cli", "--pi-cli")]
         mode = argv[0] if argv and argv[0] in ("agent", "team") else "agent"
         sys.argv = [f"{mode}.py"] + argv[1:]
         if mode == "team":

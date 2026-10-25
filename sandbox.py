@@ -18,7 +18,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-IMAGE_TAG = "pi-engine:latest"
+IMAGE_TAG = "jm-engine:latest"
 CONTAINER_WORKDIR = "/workspace"
 CONTAINER_APP = "/app"
 
@@ -34,8 +34,8 @@ ENV PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8
 RUN pip install --no-cache-dir "openai>=1.40"
 WORKDIR /app
 COPY {sources} /app/
-RUN useradd -m -u 10001 pi
-USER pi
+RUN useradd -m -u 10001 jm
+USER jm
 WORKDIR {workdir}
 # 不设 ENTRYPOINT：完整命令由 build_run_command 指定（避免入口与其参数叠加重复）
 CMD ["python", "/app/agent.py"]
@@ -127,8 +127,8 @@ def engine_root() -> Path:
     if getattr(sys, "frozen", False):
         raise SandboxUnavailable(
             "沙箱模式需要用源码运行（python agent.py --sandbox）："
-            "冻结的 pi.exe 内不含可复制的引擎源码，无法构建镜像。"
-            "也可以先在有源码的机器上构建镜像 pi-engine:latest 再使用。")
+            "冻结的 jm.exe 内不含可复制的引擎源码，无法构建镜像。"
+            "也可以先在有源码的机器上构建镜像 jm-engine:latest 再使用。")
     root = Path(__file__).resolve().parent
     missing = [f for f in ENGINE_SOURCES if not (root / f).exists()]
     if missing:
@@ -155,7 +155,7 @@ def build_image(force: bool = False) -> str:
         return f"镜像已存在: {IMAGE_TAG}"
     root = engine_root()
     # 在临时构建目录里生成 Dockerfile + 复制源码，避免污染项目
-    with tempfile.TemporaryDirectory(prefix="pi-build-") as td:
+    with tempfile.TemporaryDirectory(prefix="jm-build-") as td:
         ctx = Path(td)
         for f in ENGINE_SOURCES:
             shutil.copy2(root / f, ctx / f)
@@ -173,7 +173,7 @@ def build_image(force: bool = False) -> str:
 def _env_file(vars_: dict) -> Path:
     """把环境变量写成临时 --env-file（比 -e 更不易在进程列表里暴露），
     调用方在容器启动后应立即删除。"""
-    fd, path = tempfile.mkstemp(prefix="pi-env-", suffix=".env")
+    fd, path = tempfile.mkstemp(prefix="jm-env-", suffix=".env")
     os.close(fd)
     p = Path(path)
     lines = []
@@ -219,7 +219,7 @@ def build_run_command(project_dir, mode="agent", env_vars=None,
       - 内存/CPU/进程数上限；--rm 一次性，结束即销毁。
     """
     project_dir = Path(project_dir).resolve()
-    name = f"pi-{uuid.uuid4().hex[:8]}"
+    name = f"jm-{uuid.uuid4().hex[:8]}"
     args = [
         docker_exe() or "docker", "run", "-i", "--rm",
         "--name", name,
@@ -232,7 +232,7 @@ def build_run_command(project_dir, mode="agent", env_vars=None,
         "-w", CONTAINER_WORKDIR,
         "-e", "PYTHONUNBUFFERED=1",
         "-e", "PYTHONIOENCODING=utf-8",
-        "-e", "PI_IN_SANDBOX=1",
+        "-e", "JM_IN_SANDBOX=1",
     ]
     if env_vars:
         args += ["--env-file", str(env_vars)]

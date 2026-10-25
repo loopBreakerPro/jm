@@ -1,7 +1,7 @@
 """用户钩子与权限规则（设计参考 Claude Code 的 hooks / permissions，见其开源仓库
 examples/hooks 与 examples/settings）。
 
-两个配置文件都放在 pi 安装目录（不随项目走，避免"恶意仓库带配置"的注入面）：
+两个配置文件都放在 jm 安装目录（不随项目走，避免"恶意仓库带配置"的注入面）：
 
 permissions.json（可选）——按工具名+参数正则的权限规则：
   {"deny": ["\\brm\\b"], "ask": ["run_command:.*git.*"]}

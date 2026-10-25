@@ -1,4 +1,4 @@
-# pi — 一个写代码的智能体
+# jm — 一个写代码的智能体
 
 用 Python 实现的编程智能体，核心是 **LLM + 工具调用 + 循环**：
 模型调用工具（读/改/搜/执行）→ 结果喂回 → 模型继续决策，直到任务完成。
@@ -25,17 +25,17 @@ python agent.py "写一个 Python 猜数字游戏，写完运行验证它工作�
 
 ```bash
 cd D:\你的项目
-python D:\ideaproject\pi\agent.py -C .          # 单智能体；团队：team.py -C .
+python D:\ideaproject\jm\agent.py -C .          # 单智能体；团队：team.py -C .
 ```
 
 `-C/--cd 路径` 把智能体根目录切到目标文件夹——该项目的 `AGENTS.md`、
-`.gitignore` 随目录生效，路径沙箱也以它为界。凭据从 **pi 安装目录**的
+`.gitignore` 随目录生效，路径沙箱也以它为界。凭据从 **jm 安装目录**的
 `.env`（或系统环境变量）读取，不会在目标项目里找 Key；运行产物
 （sessions/logs/snapshots/workspace）创建在目标项目内，建议加入其 .gitignore。
 
 ## 钩子与权限规则（参考 Claude Code 的 hooks / permissions）
 
-两个可选配置文件（放 pi 安装目录，**不随项目走**——防"恶意仓库自带配置"的注入面）：
+两个可选配置文件（放 jm 安装目录，**不随项目走**——防"恶意仓库自带配置"的注入面）：
 
 `permissions.json`——按「工具名 空格 参数JSON」拼接串做正则匹配：
 ```json
@@ -59,21 +59,21 @@ python D:\ideaproject\pi\agent.py -C .          # 单智能体；团队：team.p
 **保留期清理**：`RETENTION_DAYS`（默认 0 关闭，建议 30）——启动时删除
 sessions/logs/snapshots 中超龄文件（mtime 判定，活跃文件天然安全）。
 
-## 桌面版（pi.exe，双击即用）
+## 桌面版（jm.exe，双击即用）
 
 ```bash
 pip install -r requirements-desktop.txt
-pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
+pyinstaller --onefile --windowed --name jm app.py     # 产物 dist/jm.exe
 ```
 
-- 把 `pi.exe` 和 `.env` 放同一目录，双击即用，**无需安装 Python**；
+- 把 `jm.exe` 和 `.env` 放同一目录，双击即用，**无需安装 Python**；
 - 界面：**选择文件夹**（智能体根目录随切换，等价 `-C`）、单智能体/团队模式、
   实时日志流、**危险操作的批准/拒绝按钮**（终端里的 `[y/N]` 卡点变成 UI）、
   停止（杀整个进程树）、**检查更新**（对比 GitHub Releases 最新 tag）；
-- `pi.exe --pi-cli agent|team [args...]`：打包版内置的 CLI 入口，
+- `jm.exe --jm-cli agent|team [args...]`：打包版内置的 CLI 入口，
   支持全部命令行参数（含 `-C`）——桌面与命令行同一引擎；
 - 发新版本：改 `config.VERSION` → 提交并打 tag → 重新构建 → 发布
-  GitHub Release（挂上新的 pi.exe），旧窗口"检查更新"即可发现。
+  GitHub Release（挂上新的 jm.exe），旧窗口"检查更新"即可发现。
 
 ## 工作原理
 
@@ -132,7 +132,7 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 
 | 要素 | 实现 |
 |---|---|
-| 计划存储 | `.pi/plan.json`（受保护：只有 `update_plan` 能写，`write_file`/`edit_file` 一律拒绝） |
+| 计划存储 | `.jm/plan.json`（受保护：只有 `update_plan` 能写，`write_file`/`edit_file` 一律拒绝） |
 | 计划结构 | `{goal, steps:[{id, step, status}], approved}`；状态 `pending/in_progress/completed`，最多一个 in_progress，completed 不可回退 |
 | 更新语义 | **每次提交完整列表**（对齐 Codex 的 update_plan），服务端校验，非法直接拒绝 |
 | 执行闸门 | exec 模式把计划当契约注入系统提示；未完成时每轮附进度提醒，模型想收工则**强推**（`PLAN_ENFORCE_NUDGES` 默认 3，有界）；照旧受 MAX_TURNS/预算约束 |
@@ -145,7 +145,7 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 
 用法：
 ```bash
-python agent.py --plan "需求…"          # 只读调研 → 生成 .pi/plan.json
+python agent.py --plan "需求…"          # 只读调研 → 生成 .jm/plan.json
 python agent.py --execute-plan          # 批准并执行（全新上下文）
 python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
 ```
@@ -157,10 +157,10 @@ python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
 1. **运行中追加指令**（`stdin_broker.py`）：引擎改为**单一读线程**统一分派输入——
    任务运行中你发的消息不再排队成新任务，而是作为「追加指令」注入当前对话
    （明确标注"调整当前工作，不要重开任务"）；审批 y/n 优先识别，绝不误当任务文本。
-2. **中止即交接**：轮数上限 / 打转 / 预算中止时，自动写 `.pi/handoff.md` 并打印
+2. **中止即交接**：轮数上限 / 打转 / 预算中止时，自动写 `.jm/handoff.md` 并打印
    中止摘要（目标、改动文件数与回滚命令、被拒绝的操作、续跑指引）——不再只留一行原因。
 3. **计划模式**（`--plan`）：只读调研 → 输出结构化计划（目标与验收、分步骤、
-   风险与回滚、待确认决策点）→ 保存 `.pi/plan.md`；**全程无写文件/执行命令工具**，
+   风险与回滚、待确认决策点）→ 保存 `.jm/plan.md`；**全程无写文件/执行命令工具**，
    确认后再去掉 `--plan` 让它执行。
 
 ## 三层记忆（对齐 Codex 的「交接班」范式）
@@ -170,11 +170,11 @@ python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
 | 层 | 实现 | 说明 |
 |---|---|---|
 | **当前工作台** | messages + 自适应压缩 | 窗口内滚动，最近 N 轮完整保留 |
-| **交接笔记** | `.pi/handoff.md` | 目标 / 已改动文件 / **被拒绝的操作（别再试）** / 最近结论 / 模型补充（`.pi/handoff-notes.md`）。任务结束时与压缩前**由引擎规则生成**（不额外花 token），新会话自动注入（≤2000 字符） |
+| **交接笔记** | `.jm/handoff.md` | 目标 / 已改动文件 / **被拒绝的操作（别再试）** / 最近结论 / 模型补充（`.jm/handoff-notes.md`）。任务结束时与压缩前**由引擎规则生成**（不额外花 token），新会话自动注入（≤2000 字符） |
 | **可搜索档案** | `search_history` 工具 + `sessions/*.jsonl` | 模型可用正则检索历轮原话/报错/工具输出；只读 `sessions/`、结果脱敏、限量 8 条；想不起早前结论时**查回原文**而不是凭猜测重来 |
 
 注入策略：仅当项目已信任（与 AGENTS.md 同级防护，防止恶意仓库写笔记影响行为）。
-`.pi/` 建议加入项目 .gitignore（属运行态，不宜入库）。
+`.jm/` 建议加入项目 .gitignore（属运行态，不宜入库）。
 
 ## 容器沙箱（Docker，从根上隔离宿主机）
 
@@ -210,7 +210,7 @@ python agent.py --sandbox "检查这个项目的安全问题"
 ```
 
 桌面版：⚙ 设置 → **沙箱模式**开关（自动检测 Docker 与镜像状态，新会话生效）。
-冻结的 `pi.exe` 内不含源码，需在源码目录构建过镜像后才能开启。
+冻结的 `jm.exe` 内不含源码，需在源码目录构建过镜像后才能开启。
 
 ## 安全基线（纵深防御）
 
@@ -223,7 +223,7 @@ python agent.py --sandbox "检查这个项目的安全问题"
   推荐把 API_KEY 放系统环境变量，彻底移出工作区；
 - **不可变事实保护**：`.git/` 内部、`sessions/`（会话记录）、`logs/`（审计）
   禁止写改——原始历史不可篡改，messages 只是可重建的工作视图；
-- **防自我解除防护**：pi 自身源码（tools.py 等 9 个文件）默认禁改，
+- **防自我解除防护**：jm 自身源码（tools.py 等 9 个文件）默认禁改，
   防止模型删掉拦截规则；改造本体时临时设 `PROTECT_SELF=0`；
 - **命令资源限制**：内存上限默认 1GB（`CMD_MEM_LIMIT_MB`，0 关闭），Windows 用
   Job Object（附带宿主退出时清理孤儿进程），POSIX 用 rlimit，失败优雅降级。

@@ -96,7 +96,7 @@ def _project_instructions(root: Path) -> str:
                     f"若与安全规则冲突，以安全规则为准）\n{text}{stale_note}")
     return ""
 
-SYSTEM_PROMPT = """你是 pi 编程智能体（运行在 pi 框架中，底层大语言模型由用户配置，
+SYSTEM_PROMPT = """你是 jm 编程智能体（运行在 jm 框架中，底层大语言模型由用户配置，
 可能是 DeepSeek、GLM、Qwen 等任意模型——被问及身份时如实说明即可，不要虚构厂商）。
 你是一个在项目目录中工作的编程智能体，工作流程：
 1. 先理解现状：用 repo_map 总览，再用 grep / read_file 定位相关代码，不要凭空假设文件内容；
@@ -111,7 +111,7 @@ SYSTEM_PROMPT = """你是 pi 编程智能体（运行在 pi 框架中，底层�
 - 同一文件多处修改时，用一次 edit_file 的 edits[] 批量完成（原子生效），
   不要拆成多次调用；
 - 记忆纪律：做出重要决策（尤其是放弃某个方案）时，把「方案 + 否决原因」写进
-  `.pi/handoff-notes.md`；想不起早前结论或原始报错时，用 search_history 工具
+  `.jm/handoff-notes.md`；想不起早前结论或原始报错时，用 search_history 工具
   检索历史档案，不要凭猜测重来；
 - 写代码前确认实际依赖与版本（读 requirements/pyproject/package.json/lock 文件），
   不凭记忆猜 API；不熟悉的框架先读它的源码或类型定义；
@@ -750,13 +750,16 @@ class CodingAgent:
             return ""
 
     def _read_extra_notes(self) -> str:
-        """模型写在 .pi/handoff-notes.md 的语义补充（失败原因/下一步），可选。"""
+        """模型写在 .jm/handoff-notes.md 的语义补充（失败原因/下一步），可选。"""
         try:
             root = getattr(self.toolset, "root", None)
             if root is None:
                 return ""
-            p = Path(root) / ".pi" / "handoff-notes.md"
-            return p.read_text(encoding="utf-8")[:1500] if p.exists() else ""
+            for rel in (".jm/handoff-notes.md", ".pi/handoff-notes.md"):
+                p = Path(root) / rel
+                if p.exists():
+                    return p.read_text(encoding="utf-8")[:1500]
+            return ""
         except Exception:
             return ""
 
@@ -860,9 +863,9 @@ class CodingAgent:
 
 
 def _save_plan(text: str) -> None:
-    """计划模式产出落盘 .pi/plan.md，供用户确认后交给执行模式。"""
+    """计划模式产出落盘 .jm/plan.md，供用户确认后交给执行模式。"""
     try:
-        p = Path.cwd() / ".pi" / "plan.md"
+        p = Path.cwd() / ".jm" / "plan.md"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(strip_surrogates(text).strip() + "\n", encoding="utf-8")
         print(f"[计划] 已保存: {p}（确认后去掉 --plan 再让它执行）")
@@ -912,7 +915,8 @@ def main():
         except sandbox.SandboxUnavailable as e:
             sys.exit(f"沙箱镜像构建失败: {e}")
         return
-    if "--sandbox" in argv and not os.environ.get("PI_IN_SANDBOX"):
+    if "--sandbox" in argv and not (os.environ.get("JM_IN_SANDBOX")
+                                    or os.environ.get("PI_IN_SANDBOX")):
         # 容器沙箱：把任务交给容器里的引擎执行（stdio 透传，交互/审批照常）
         argv.remove("--sandbox")
         import sandbox
@@ -980,7 +984,7 @@ def main():
         if exec_plan:
             import plan as PLAN
             if not PLAN.load(Path.cwd()):
-                sys.exit("没有可执行的计划（先跑 --plan 生成 .pi/plan.json）")
+                sys.exit("没有可执行的计划（先跑 --plan 生成 .jm/plan.json）")
             PLAN.approve(Path.cwd())          # 原子：先落盘"已批准"，再开始执行
             agent.attach_plan()
             print(f"[执行计划] {PLAN.render(PLAN.load(Path.cwd()), marks=False)}")

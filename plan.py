@@ -1,7 +1,7 @@
 """计划（Plan Mode）的数据模型：受保护、可校验、可续跑的「人机契约」。
 
 设计要点：
-  · 计划是**结构化 JSON**（`.pi/plan.json`），不是自由文本里的标签——
+  · 计划是**结构化 JSON**（`.jm/plan.json`），不是自由文本里的标签——
     工具通道写入 + 服务端校验，才能当契约用；
   · **每次提交完整列表**（对齐 Codex 的 update_plan 语义）：不维护增量/id 映射；
   · 状态枚举 pending / in_progress / completed；最多一个 in_progress，completed 不可回退；
@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 
 STATUSES = ("pending", "in_progress", "completed")
-PLAN_REL = ".pi/plan.json"
+PLAN_REL = ".jm/plan.json"
+LEGACY_PLAN_REL = ".pi/plan.json"         # 改名前的目录，仅读取兼容
 MAX_STEPS = 30
 MAX_STEP_CHARS = 300
 
@@ -27,14 +28,18 @@ def plan_path(root) -> Path:
 
 
 def load(root):
-    p = plan_path(root)
-    if not p.exists():
-        return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return data if isinstance(data, dict) and data.get("steps") else None
+    """读计划：优先 .jm/plan.json，旧项目回退 .pi/plan.json。"""
+    for rel in (PLAN_REL, LEGACY_PLAN_REL):
+        p = Path(root) / rel
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("steps"):
+            return data
+    return None
 
 
 def save(root, plan) -> Path:

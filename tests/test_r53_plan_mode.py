@@ -1,7 +1,7 @@
 """R53：计划模式（对齐 Codex Plan Mode 的结构化契约）。
 
 关键设计（与 Codex 的差异均有意为之）：
-  · 计划用 JSON（.pi/plan.json）而非 <proposed_plan> 标签——工具通道可校验；
+  · 计划用 JSON（.jm/plan.json）而非 <proposed_plan> 标签——工具通道可校验；
   · update_plan 每次提交**完整列表**，状态 pending/in_progress/completed；
   · 计划文件受保护：只有 update_plan 能写；
   · 执行模式有"完成闸门"：未完成时强推（有界 PLAN_ENFORCE_NUDGES）；
@@ -40,10 +40,10 @@ def test_update_plan_tool_emits_event_and_protects_file(tmp_path, capsys):
     assert "☐" in out and "写 a.py" in out
     printed = capsys.readouterr().out
     assert config.PLAN_SENTINEL in printed         # 界面事件
-    assert (tmp_path / ".pi" / "plan.json").exists()
+    assert (tmp_path / ".jm" / "plan.json").exists()
     # 计划文件受保护：write_file / edit_file 不得改
     main = Toolset(tmp_path, "main", name="m")
-    assert "受保护路径" in main.write_file(".pi/plan.json", "{}")
+    assert "受保护路径" in main.write_file(".jm/plan.json", "{}")
 
 
 def test_approve_is_persisted(tmp_path):

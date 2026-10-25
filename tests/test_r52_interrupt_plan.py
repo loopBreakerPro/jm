@@ -67,7 +67,7 @@ def test_plan_mode_is_readonly_and_saves_plan(tmp_path, monkeypatch, capsys):
         return "## 计划\n1. 修 return\n2. 加测试"
     monkeypatch.setattr(AG.CodingAgent, "run", fake_run)
     AG.main()
-    p = tmp_path / ".pi" / "plan.md"
+    p = tmp_path / ".jm" / "plan.md"
     assert p.exists() and "修 return" in p.read_text(encoding="utf-8")
     assert (tmp_path / "calc.py").read_text(encoding="utf-8").endswith("return a-b\n")
 

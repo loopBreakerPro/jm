@@ -142,14 +142,15 @@ REFUSAL_MARKERS = (
 # 受保护路径（相对工具集根目录）：
 # - .env 读写全拦（凭据独立存储：密钥应放系统环境变量，不放工作区）
 # - .git/、sessions/、logs/ 禁写（不可变事实：版本库内部、会话记录、审计日志）
-# - pi 自身源码禁写（防"自我解除防护"：改掉 tools.py 里的拦截规则）
+# - jm 自身源码禁写（防"自我解除防护"：改掉 tools.py 里的拦截规则）
 _ENV_FILE = re.compile(r"(?<![\w.\-])\.env(?![\w.\-])")     # 不匹配 .env.example / x.env
 _WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
                   re.compile(r"^sessions(/|$)"),
                   re.compile(r"^logs(/|$)"),
                   re.compile(r"^snapshots(/|$)"),
-                  re.compile(r"^\.pi/plan\.json$"),   # 计划契约：只允许 update_plan 写
-                  re.compile(r"^\.pi/handoff\.md$"))  # 交接笔记：引擎生成，防被覆盖
+                  # 计划契约/交接笔记：引擎生成，工具不得改写（新旧目录都保护）
+                  re.compile(r"^\.(jm|pi)/plan\.json$"),
+                  re.compile(r"^\.(jm|pi)/handoff\.md$"))
 _SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
                  "session.py", "journal.py", "redact.py", "requirements.txt"}
 
