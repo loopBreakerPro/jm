@@ -7,6 +7,20 @@ from pathlib import Path
 VERSION = "0.1.0"
 
 
+def force_utf8_stdio():
+    """入口统一强制标准流 UTF-8。必须三个流都设：
+    - stdout/stderr：PyInstaller windowed bootloader 剥离 PYTHON* 环境变量，
+      输出退回 GBK（乱码根因，已取证）；
+    - stdin：GUI 管道写入的 UTF-8 输入被 GBK locale 解读成乱码 + surrogateescape
+      （\\udc80），随请求发给 API 时炸 UnicodeEncodeError（已取证）。"""
+    import sys
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _load_dotenv(path) -> None:
     p = Path(path)
     if not p.exists():

@@ -317,13 +317,9 @@ def run_window():
 
 
 def main():
-    # PyInstaller windowed bootloader 会剥离 PYTHON* 环境变量，内嵌解释器的
-    # stdout 会退回 GBK locale——在任何输出发生前强制 UTF-8（乱码根因，已取证）
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+    # PyInstaller windowed bootloader 会剥离 PYTHON* 环境变量，标准流退回 GBK——
+    # 三个流（含 stdin，GUI 管道输入的读取方）都必须强制 UTF-8（均有取证）
+    config.force_utf8_stdio()
     argv = sys.argv[1:]
     if "--pi-cli" in argv:                        # 打包版子进程入口
         argv = [a for a in argv if a != "--pi-cli"]

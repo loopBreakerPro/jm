@@ -280,6 +280,7 @@ class TeamAgent:
 
 
 def main():
+    config.force_utf8_stdio()
     argv = sys.argv[1:]
     if argv and argv[0] in ("-C", "--cd"):           # 切到目标项目文件夹工作
         if len(argv) < 2:

@@ -224,6 +224,7 @@ class CodingAgent:
         self._refresh_system_prompt()
         self._run_id = uuid.uuid4().hex[:8]
         changes_at_start = self.toolset.file_changes
+        task = strip_surrogates(task)   # 输入兜底消毒：坏字符不进历史、不发往 API
         self.messages.append({"role": "user", "content": task})
         self._persist(self.messages[-1])
         journal.log_event(self.name, "run_start", task=task[:200])
@@ -253,6 +254,7 @@ class CodingAgent:
             except Exception as e:
                 self.last_turns = turn + 1
                 self._log_end("api_error", turn + 1, t0, tokens_in, tokens_out)
+                self._dump_api_error(e)                 # 现场转储：定位坏字符来源
                 where = f"，可用 python agent.py --resume {self.session_file} 续跑" \
                     if self.session_file else ""
                 print(f"\n[{self.name}] API 调用失败（{type(e).__name__}: {str(e)[:120]}），"
@@ -318,6 +320,28 @@ class CodingAgent:
                 + tokens_out / 1e6 * config.COST_PER_MTOK_OUT, 4)
         journal.log_event(self.name, "run_end", **fields)
 
+    def _dump_api_error(self, e):
+        """API 崩溃现场转储：repr() 把代理字符转义成可见文本（自身安全），
+        写入 logs/api-crash-dump.txt 供定位（repr 内容本身 ASCII 安全）。"""
+        try:
+            from pathlib import Path as _P
+            dump = [f"error: {e!r}",
+                    f"model: {self.model}",
+                    "messages:"]
+            for i, m in enumerate(self.messages):
+                dump.append(f"  [{i}] {m.get('role')}: "
+                            f"{(m.get('content') or '')!r:.400}")
+                if m.get("tool_calls"):
+                    dump.append(f"      tool_calls: "
+                                f"{[c['function']['name'] for c in m['tool_calls']]}")
+            dump.append("tools: " + ", ".join(
+                s["function"]["name"] for s in self.schemas))
+            _P(config.LOG_DIR).mkdir(parents=True, exist_ok=True)
+            (_P(config.LOG_DIR) / "api-crash-dump.txt").write_text(
+                "\n".join(dump), encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     def _execute(self, call) -> str:
         name = call.function.name
         t0 = time.monotonic()
@@ -357,6 +381,7 @@ class CodingAgent:
 
 
 def main():
+    config.force_utf8_stdio()      # 管道/冻结环境下 stdin 默认 GBK，读 GUI 输入会乱码
     argv = sys.argv[1:]
     # Codex 风格的 -C/--cd：切到目标项目文件夹工作（智能体根目录=该文件夹，
     # 项目指令 AGENTS.md、.gitignore 等随目录生效）
