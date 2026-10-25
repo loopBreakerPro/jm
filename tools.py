@@ -147,7 +147,9 @@ _ENV_FILE = re.compile(r"(?<![\w.\-])\.env(?![\w.\-])")     # 不匹配 .env.exa
 _WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
                   re.compile(r"^sessions(/|$)"),
                   re.compile(r"^logs(/|$)"),
-                  re.compile(r"^snapshots(/|$)"))     # 快照是回滚依据，同样不可改写
+                  re.compile(r"^snapshots(/|$)"),
+                  re.compile(r"^\.pi/plan\.json$"),   # 计划契约：只允许 update_plan 写
+                  re.compile(r"^\.pi/handoff\.md$"))  # 交接笔记：引擎生成，防被覆盖
 _SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
                  "session.py", "journal.py", "redact.py", "requirements.txt"}
 
@@ -162,6 +164,15 @@ def _confirm(prompt: str) -> bool:
     if stdin_broker.active():
         return stdin_broker.get().ask(prompt)
     return input(prompt).strip().lower() in ("y", "yes")
+
+
+def _is_tty() -> bool:
+    """是否真实终端（决定事件用纯文本还是协议行）。"""
+    try:
+        import sys
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
 
 
 def _kill_tree(pid: int) -> None:
@@ -808,6 +819,27 @@ class Toolset:
         return self._truncate(rel + (f"\n[共 {len(matches)} 个，仅显示前 200 个]"
                                      if len(matches) > 200 else ""))
 
+    def update_plan(self, steps, goal: str = None) -> str:
+        """提交**完整**的计划列表（不是增量）。每步含 step 与 status
+        （pending/in_progress/completed）。计划是受保护契约，只有本工具能写。"""
+        import plan as PLAN
+        try:
+            p = PLAN.update(self.root, steps, goal=goal)
+        except PLAN.PlanError as e:
+            return f"计划被拒绝：{e}"
+        self._plan_event(p)
+        return PLAN.render(p)
+
+    def _plan_event(self, plan) -> None:
+        """通知界面刷新计划卡片（TTY 打印紧凑进度，管道发结构化事件）。"""
+        import plan as PLAN
+        if _is_tty():
+            print(PLAN.render(plan, marks=False))
+        else:
+            print(config.PLAN_SENTINEL
+                  + json.dumps({"plan": plan, "text": PLAN.render(plan)}, ensure_ascii=False),
+                  flush=True)
+
     def search_history(self, query: str, limit: int = 8) -> str:
         """检索**历史会话记录**（含所有轮的用户原话、助手文本、工具输出）。
 
@@ -939,6 +971,17 @@ class Toolset:
                 "何时不用：按文件名找用 glob_files",
                 {"pattern": {"type": "string"}, "glob": {"type": "string"}},
                 self.grep),
+            "update_plan": (
+                "提交完整计划列表（每次都必须给全部步骤，不是增量）。"
+                "每步 {step, status}，status ∈ pending/in_progress/completed，"
+                "最多一个 in_progress。何时用：规划阶段建立计划、执行阶段推进状态；"
+                "何时不用：闲聊/单步小任务无需计划",
+                {"steps": {"type": "array",
+                           "items": {"type": "object",
+                                     "properties": {"step": {"type": "string"},
+                                                    "status": {"type": "string"}}}},
+                 "goal": {"type": "string"}},
+                self.update_plan),
             "search_history": (
                 "检索历史会话档案（历轮用户原话、助手文本、工具输出）。"
                 "何时用：想不起以前讨论/否决过什么方案、要找原始报错或用户原话"
@@ -947,7 +990,8 @@ class Toolset:
                 {"query": {"type": "string"}, "limit": {"type": "integer"}},
                 self.search_history),
         }
-        names = (["read_file", "glob_files", "grep", "repo_map"]
+        # readonly（含计划模式）：只读工具 + update_plan（计划文件是状态不是代码）
+        names = (["read_file", "glob_files", "grep", "repo_map", "update_plan"]
                  if self.role == "readonly" else list(all_tools))
         registry = {n: all_tools[n] for n in names}
         schemas = [{

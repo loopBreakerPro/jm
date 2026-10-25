@@ -198,6 +198,9 @@ class CodingAgent:
         self._ptl_retried = False   # "上下文超限"自愈每任务只重试一次
         self._task_text = ""        # 当前任务原文（交接笔记的"目标"）
         self._handoff_extra = ""    # 模型补充的失败原因/下一步（可选文件回读）
+        self._plan_active = False   # 执行模式：已批准计划作为契约
+        self._plan_nudges = 0       # "计划未完成"强推次数（有界）
+        self._plan_signature = ""   # 上次注入的计划状态（未变则不重复注入）
         if config.RETENTION_DAYS > 0:
             try:
                 import journal as _j
@@ -370,6 +373,58 @@ class CodingAgent:
         return SimpleNamespace(choices=[SimpleNamespace(message=message)],
                                usage=usage, pi_streamed=True)
 
+    def attach_plan(self) -> bool:
+        """执行模式：把已批准的计划注入系统提示（契约）。返回是否有计划。"""
+        import plan as PLAN
+        if not PLAN.load(self.toolset.root):
+            return False
+        self._plan_active = True
+        self._refresh_system_prompt()
+        return True
+
+    def _plan_gate_before_turn(self) -> None:
+        """每轮顶部：计划未完成时注入一行状态（签名不变则不重复，省 token）。"""
+        if not self._plan_active:
+            return
+        import plan as PLAN
+        p = PLAN.load(self.toolset.root)
+        if not p or PLAN.is_complete(p):
+            return
+        cur = PLAN.current_step(p)
+        done, total = PLAN.progress(p)
+        sig = f"{done}/{total}:{cur['id'] if cur else '-'}"
+        if sig == self._plan_signature:
+            return
+        self._plan_signature = sig
+        msg = {"role": "user",
+               "content": "（计划状态）进度 " + f"{done}/{total}" +
+                          ("，当前步骤: " + str(cur["id"]) + ". " + cur["step"] if cur else "") +
+                          "。请推进该步骤，不要提前收工。"}
+        self.messages.append(msg)
+        self._persist(msg)
+
+    def _plan_gate_on_finish(self) -> bool:
+        """模型想收工时：计划未完成则强推继续（有界）。返回 True=继续跑。"""
+        if not self._plan_active:
+            return False
+        import plan as PLAN
+        p = PLAN.load(self.toolset.root)
+        if not p or PLAN.is_complete(p) or self._plan_nudges >= config.PLAN_ENFORCE_NUDGES:
+            return False
+        self._plan_nudges += 1
+        cur = PLAN.current_step(p)
+        done, total = PLAN.progress(p)
+        msg = {"role": "user",
+               "content": f"（系统检查）计划尚未完成（{done}/{total}）"
+                          + (f"，当前步骤 {cur['id']}. {cur['step']}" if cur else "")
+                          + "。请继续执行并用 update_plan 更新状态；全部 completed 后才能结束。"}
+        self.messages.append(msg)
+        self._persist(msg)
+        journal.log_event(self.name, "plan_nudge", done=done, total=total,
+                          nudge=self._plan_nudges)
+        print(f"  [{self.name}] 计划未完成（{done}/{total}），继续推进（第 {self._plan_nudges} 次提醒）")
+        return True
+
     def _refresh_system_prompt(self):
         """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
         会话中途的修改也能生效（字符串不变则不动，不影响上下文缓存）。"""
@@ -377,7 +432,11 @@ class CodingAgent:
                   if self.trust_status == "trusted" else "")
         handoff_note = (handoff.inject_text(self.toolset.root)
                         if self.trust_status == "trusted" else "")
-        new = self._system_base + inject + handoff_note
+        plan_note = ""
+        if self._plan_active:
+            import plan as PLAN
+            plan_note = PLAN.contract_text(self.toolset.root)
+        new = self._system_base + inject + handoff_note + plan_note
         if self.messages and self.messages[0].get("role") == "system" \
                 and self.messages[0]["content"] != new:
             self.messages[0]["content"] = new
@@ -442,6 +501,7 @@ class CodingAgent:
             if last_prompt_tokens and (last_prompt_tokens
                                        > config.CONTEXT_TOKENS * 0.75):
                 self._write_handoff(task)
+            self._plan_gate_before_turn()      # 计划未完成时注入进度（去重）
             # 用户在执行过程中追加的指令：注入当前对话（明确要求"调整而非重开"）
             try:
                 import stdin_broker
@@ -495,6 +555,8 @@ class CodingAgent:
                             self.messages.append(self._assistant_to_dict(msg))
                             self._persist(self.messages[-1])
                             if not msg.tool_calls:
+                                if self._plan_gate_on_finish():
+                                    continue
                                 self.last_turns = turn + 1
                                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
                                 self._write_handoff(self._task_text)
@@ -541,6 +603,8 @@ class CodingAgent:
             self.messages.append(self._assistant_to_dict(msg))
             self._persist(self.messages[-1])
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
+                if self._plan_gate_on_finish():
+                    continue
                 self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
                 self._write_handoff(self._task_text)
@@ -820,6 +884,8 @@ def main():
     argv = [a for a in argv if a != "--read-only"]
     plan_mode = "--plan" in argv            # 计划模式：只读调研 → 出计划 → 待确认
     argv = [a for a in argv if a != "--plan"]
+    exec_plan = "--execute-plan" in argv     # 执行已批准的计划（可配 --resume 保留上下文）
+    argv = [a for a in argv if a != "--execute-plan"]
     if plan_mode:
         read_only = True                    # 计划模式不写任何文件
     if "--build-image" in argv:            # 构建沙箱镜像（需要 Docker + 源码）
@@ -895,12 +961,21 @@ def main():
         agent = CodingAgent()
         rest = argv
     try:
+        if exec_plan:
+            import plan as PLAN
+            if not PLAN.load(Path.cwd()):
+                sys.exit("没有可执行的计划（先跑 --plan 生成 .pi/plan.json）")
+            PLAN.approve(Path.cwd())          # 原子：先落盘"已批准"，再开始执行
+            agent.attach_plan()
+            print(f"[执行计划] {PLAN.render(PLAN.load(Path.cwd()), marks=False)}")
         if agent.session_file:
             print(f"本会话记录: {agent.session_file}")
         if rest:
             result = agent.run(" ".join(rest))
             if plan_mode and result:
                 _save_plan(result)
+        elif exec_plan:
+            agent.run("按已批准的计划开始实施。完成后总结每步结果。")
         else:
             mode = "（计划模式·只读）" if plan_mode else ("（只读分析模式）" if read_only else "")
             print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，exit 退出。")
@@ -917,8 +992,45 @@ def main():
                 result = agent.run(task, images=images)
                 if plan_mode and result:
                     _save_plan(result)
+                if plan_mode:
+                    # 计划完成 → 三选项原子切换（先落盘"已批准"，再切换/发送）
+                    agent = _maybe_transition_to_exec(agent)
+                    if agent is None:
+                        break
     finally:
         agent.close()
+
+
+def _maybe_transition_to_exec(agent):
+    """计划完成后询问是否执行；返回执行代理（None=退出）。
+
+    原子性：先把 approved 落盘、再创建执行代理、最后才发"开始实施"。
+    选项：a 保留上下文执行 / b 清空上下文执行 / c 继续修改 / q 退出。
+    """
+    import plan as PLAN
+    p = PLAN.load(Path.cwd())
+    if not p:
+        return agent
+    print("\n" + PLAN.render(p))
+    if PLAN.is_complete(p):
+        print("[计划] 全部步骤已完成，无需执行。")
+        return agent
+    ans = (stdin_broker.get().next_task(
+        "\n选择：[a] 执行（保留上下文） [b] 清空上下文执行 [c] 继续修改 [q] 退出\n> ") or "").strip().lower()
+    if ans in ("q", "exit", "quit", ""):
+        return None
+    if ans in ("c", "continue"):
+        return agent
+    PLAN.approve(Path.cwd())                  # ① 先落盘批准
+    exec_agent = CodingAgent(toolset=Toolset(Path.cwd(), "main", name="main"))
+    if ans.startswith("a"):                   # ② 保留上下文：继承消息历史
+        exec_agent.messages = [exec_agent.messages[0]] + [
+            m for m in agent.messages[1:]]
+    exec_agent.attach_plan()                  # ③ 注入契约
+    agent.close()
+    print("[执行] 开始按计划实施…")
+    exec_agent.run("按已批准的计划开始实施。完成一步就用 update_plan 更新状态。")
+    return exec_agent
 
 
 if __name__ == "__main__":

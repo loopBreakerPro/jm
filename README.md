@@ -126,6 +126,30 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 `rm -rf`、`git reset --hard` 等危险命令会先请求人工确认（子代理则是直接拦截）；
 所有工具输出截断（默认 8000 字符），避免撑爆上下文。
 
+## 计划模式（Plan Mode，对齐 Codex 的结构化契约）
+
+**规划与执行物理隔离**：计划阶段工具集只有只读工具 + `update_plan`，**根本没有写文件/执行命令的能力**。
+
+| 要素 | 实现 |
+|---|---|
+| 计划存储 | `.pi/plan.json`（受保护：只有 `update_plan` 能写，`write_file`/`edit_file` 一律拒绝） |
+| 计划结构 | `{goal, steps:[{id, step, status}], approved}`；状态 `pending/in_progress/completed`，最多一个 in_progress，completed 不可回退 |
+| 更新语义 | **每次提交完整列表**（对齐 Codex 的 update_plan），服务端校验，非法直接拒绝 |
+| 执行闸门 | exec 模式把计划当契约注入系统提示；未完成时每轮附进度提醒，模型想收工则**强推**（`PLAN_ENFORCE_NUDGES` 默认 3，有界）；照旧受 MAX_TURNS/预算约束 |
+| 原子切换 | 批准时先把 `approved` 落盘，再创建执行会话、最后才发"开始实施"——不会出现"切了模式没发指令"或反之 |
+| 桌面版 | 权限下拉新增「计划（只读，先出计划）」；顶部计划卡片显示步骤与状态，三个按钮：**执行（保留上下文）/ 清空上下文执行 / 继续规划** |
+
+**与 Codex 的两处有意差异**：
+1. 计划存 JSON 而非 `<proposed_plan>` XML 标签——工具通道可校验，标签依赖自由文本解析（易被截断/夹带）；
+2. "保留/清空上下文执行"复用我们已有的 append-only 会话 + `--resume`，无需新机制。
+
+用法：
+```bash
+python agent.py --plan "需求…"          # 只读调研 → 生成 .pi/plan.json
+python agent.py --execute-plan          # 批准并执行（全新上下文）
+python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
+```
+
 ## 中断与计划（对齐 Codex 的「交接班 + 计划」实践）
 
 三个应对「长任务被反复打断」的机制（均有回归测试）：

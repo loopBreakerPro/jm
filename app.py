@@ -51,7 +51,9 @@ class AgentProcess:
     """以子进程方式驱动 CLI 引擎；流式收集输出行，识别审批提示。"""
 
     def __init__(self, mode: str, cwd: Path, approval: str = "ask",
-                 readonly: bool = False, env_extra=None, sandbox: bool = False):
+                 readonly: bool = False, env_extra=None, sandbox: bool = False,
+                 plan_phase: str = ""):
+        self.plan_phase = plan_phase              # "" | "plan" | "execute"
         self.mode = mode                          # "agent" | "team"
         self.cwd = Path(cwd)
         self.approval = approval                  # ask | yolo（会话级"完全权限"）
@@ -70,7 +72,11 @@ class AgentProcess:
             argv = [sys.executable, "--pi-cli", self.mode]
         else:
             argv = [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
-        if self.readonly:
+        if self.plan_phase == "plan":
+            argv += ["--plan"]
+        elif self.plan_phase == "execute":
+            argv += ["--execute-plan"]
+        elif self.readonly:
             argv += ["--read-only"]
         if self.approval == "yolo":
             argv += ["--approval-mode", "yolo"]
@@ -446,7 +452,10 @@ class Api:
             ap = AgentProcess("agent" if ro else m, self.workdir,
                               approval=approval or meta["approval"],
                               readonly=ro, env_extra=self._active_env(),
-                              sandbox=self.get_sandbox())
+                              sandbox=self.get_sandbox(),
+                              plan_phase=meta.get("plan_phase", ""))
+            if meta.get("resume_file"):
+                ap._resume_file = meta["resume_file"]
             self.sessions[key] = ap
         ap = self.sessions[key]
         ap.cwd = self.workdir
@@ -488,12 +497,14 @@ class Api:
         return ap.stop() if ap else True
 
     # ---- 多会话共存 ----
-    def create_session(self, mode="agent", approval="ask", readonly=False):
+    def create_session(self, mode="agent", approval="ask", readonly=False,
+                       plan_phase="", resume_file=None):
         """新建一个会话槽位（惰性启动）；已有会话继续运行，互不干扰。"""
         self._ctr += 1
         key = f"s{self._ctr}-{int(time.time()) % 100000}"
         self.sessions[key] = None
-        self.meta[key] = {"mode": mode, "approval": approval, "readonly": readonly}
+        self.meta[key] = {"mode": mode, "approval": approval, "readonly": readonly,
+                          "plan_phase": plan_phase, "resume_file": resume_file}
         self.active = key
         return key
 
@@ -663,6 +674,41 @@ class Api:
         import review
         return review.run_review(self.workdir)
 
+    def get_plan(self):
+        """读取当前项目的计划（供界面渲染计划卡片）。"""
+        try:
+            import plan as PLAN
+            p = PLAN.load(self.workdir)
+            if not p:
+                return {"plan": None}
+            done, total = PLAN.progress(p)
+            return {"plan": p, "done": done, "total": total,
+                    "complete": PLAN.is_complete(p),
+                    "text": PLAN.render(p)}
+        except Exception as e:
+            return {"plan": None, "error": f"{type(e).__name__}: {e}"}
+
+    def approve_plan(self, mode: str = "keep"):
+        """批准并执行计划。mode: keep=保留上下文 / clear=清空上下文。
+
+        原子性：先落盘 approved，再建执行会话（失败也不会出现"已发指令但没切换"）。
+        """
+        try:
+            import plan as PLAN
+            if not PLAN.load(self.workdir):
+                return {"ok": False, "msg": "没有可执行的计划"}
+            PLAN.approve(self.workdir)                        # ① 先落盘
+            session_file = None
+            if mode == "keep":
+                ap0 = self.sessions.get(self.active) if self.active else None
+                if ap0 is not None:                           # 复用当前会话历史
+                    session_file = None
+            key = self.create_session("agent", "ask", plan_phase="execute",
+                                      resume_file=session_file)
+            return {"ok": True, "key": key}                   # ② 新会话已就绪（惰性启动）
+        except Exception as e:
+            return {"ok": False, "msg": f"{type(e).__name__}: {e}"}
+
     def run_changes(self):
         """GUI「改动」面板：最近的文件改动（含 diff 摘要），供人工复核
         ——防 reward-hacking 的可见性入口（配合测试运行摘要警示）。
@@ -797,6 +843,14 @@ HTML = """<!DOCTYPE html>
           font-size:12px; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.15); }
   #jump:hover { background:var(--sel); }
   #jump .dotp { width:8px; height:8px; border-radius:50%; background:var(--acc); }
+  #planbox { display:none; background:var(--panel); border-bottom:1px solid var(--line);
+             padding:8px 14px; font-size:12.5px; max-height:180px; overflow-y:auto; }
+  #planbox .plan-head { font-weight:600; margin-bottom:4px; color:var(--fg); }
+  #planbox .plan-step { padding:1px 0; color:var(--dim); }
+  #planbox .plan-step.in_progress { color:var(--acc); font-weight:600; }
+  #planbox .plan-step.completed { color:var(--ok); }
+  #planbox .plan-actions { display:flex; gap:8px; margin-top:8px; }
+  #planbox .plan-actions button { border-color:var(--acc); color:var(--acc); }
   #log { flex:1; overflow-y:auto; padding:14px 16px; font:12.5px/1.7 Consolas,monospace;
          white-space:pre-wrap; word-break:break-all; background:var(--bg);
          user-select:text; -webkit-user-select:text; cursor:text; }
@@ -910,6 +964,7 @@ HTML = """<!DOCTYPE html>
     </div>
   </div>
   <div id="chat">
+    <div id="planbox"></div>
     <div style="position:relative; flex:1; display:flex; overflow:hidden;">
     <div id="log"></div>
     <div id="jump" onclick="jumpToLast()" title="回到我上一条消息">
@@ -925,6 +980,7 @@ HTML = """<!DOCTYPE html>
       <select id="amode" title="会话权限模式（对新会话生效）">
         <option value="ask">工作区内修改</option>
         <option value="readonly">仅可查看</option>
+        <option value="plan">计划（只读，先出计划）</option>
         <option value="yolo">完全权限</option>
       </select>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
@@ -1043,6 +1099,7 @@ function handleLine(l){
     return;
   }
   if(streamEl){ streamEl = null; }               // 非增量行 = 本轮流式结束
+  if(l.indexOf('@@PI-PLAN@@') >= 0){ refreshPlan(); return; }
   if(ti >= 0){
     let ev = null;
     try { ev = JSON.parse(l.slice(ti + 12)); } catch(e) { return; }
@@ -1164,10 +1221,12 @@ async function loadSess(file){
   refreshJump();
 }
 async function newSess(){
+  const am = document.getElementById('amode').value;
+  const planMode = am === 'plan';
   const key = await pywebview.api.create_session(
     document.getElementById('mode').value,
-    document.getElementById('amode').value,
-    document.getElementById('amode').value === 'readonly');
+    planMode ? 'ask' : am,
+    am === 'readonly' || planMode);
   log.innerHTML = ''; stick = true;
   const m = document.getElementById('amode').value;
   add(['[新会话] 权限模式：' + (m==='readonly'?'仅可查看':m==='yolo'?'完全权限':'工作区内修改') + '。发送任务后启动。']);
@@ -1392,6 +1451,55 @@ function renderDiffLines(container, text){
     container.appendChild(row);
   }
 }
+async function refreshPlan(){
+  const r = await pywebview.api.get_plan();
+  const box = document.getElementById('planbox');
+  if(!r || !r.plan){ box.style.display = 'none'; return; }
+  box.style.display = 'block';
+  const p = r.plan;
+  box.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'plan-head';
+  head.textContent = '计划 ' + r.done + '/' + r.total +
+    (r.complete ? '（已完成）' : '') + (p.approved ? ' · 已批准' : '');
+  box.appendChild(head);
+  const ul = document.createElement('div');
+  ul.className = 'plan-steps';
+  for(const s of p.steps){
+    const d = document.createElement('div');
+    d.className = 'plan-step ' + s.status;
+    d.textContent = (s.status === 'completed' ? '☑ ' :
+                     s.status === 'in_progress' ? '◐ ' : '☐ ') + s.id + '. ' + s.step;
+    ul.appendChild(d);
+  }
+  box.appendChild(ul);
+  if(!r.complete && !p.approved){
+    const bar = document.createElement('div');
+    bar.className = 'plan-actions';
+    const b1 = document.createElement('button');
+    b1.textContent = '执行（保留上下文）';
+    b1.onclick = function(){ approvePlan('keep'); };
+    const b2 = document.createElement('button');
+    b2.textContent = '清空上下文执行';
+    b2.onclick = function(){ approvePlan('clear'); };
+    const b3 = document.createElement('button');
+    b3.textContent = '继续规划';
+    b3.onclick = function(){ box.style.display = 'none'; };
+    bar.appendChild(b1); bar.appendChild(b2); bar.appendChild(b3);
+    box.appendChild(bar);
+  }
+}
+async function approvePlan(mode){
+  const r = await pywebview.api.approve_plan(mode);
+  if(!r.ok){ add(['[执行计划失败] ' + r.msg]); return; }
+  log.innerHTML = ''; lastUserEl = null; streamEl = null; stick = true;
+  add([mode === 'clear'
+        ? '[已批准] 在新会话中执行（上下文已清空，只带计划契约）'
+        : '[已批准] 在当前上下文继续执行']);
+  await pywebview.api.ensure();
+  await pywebview.api.send('按已批准的计划开始实施。完成一步就用 update_plan 更新状态。');
+  refreshActive(); refreshPlan(); tick();
+}
 async function showChanges(){
   const list = await pywebview.api.run_changes();
   const box = document.getElementById('chglist'); box.innerHTML = '';
@@ -1521,6 +1629,7 @@ window.addEventListener('pywebviewready', async function(){
   setInterval(tick, 400);
   setInterval(refreshProjects, 4000);
   setInterval(refreshActive, 2000);
+  setInterval(refreshPlan, 3000);
   refreshProjects();
   refreshActive();
 });

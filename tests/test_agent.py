@@ -32,4 +32,6 @@ def test_model_override(config_module, tmp_path, monkeypatch):
 
 def test_readonly_toolset(tmp_path):
     reg, _ = Toolset(tmp_path, "readonly", name="ro").build()
-    assert set(reg) == {"read_file", "glob_files", "grep", "repo_map"}
+    # 只读角色 = 只读工具 + update_plan（计划文件是状态，不是代码）
+    assert set(reg) == {"read_file", "glob_files", "grep", "repo_map",
+                        "update_plan"}

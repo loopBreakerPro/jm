@@ -23,6 +23,10 @@ STREAM = os.environ.get("STREAM", "1") != "0"
 DELTA_SENTINEL = "@@PI-DELTA@@"
 # 工具调用事件行：界面据此渲染可折叠面板（长参数不再硬截断）
 TOOL_SENTINEL = "@@PI-TOOL@@"
+# 计划事件行：界面据此刷新计划卡片
+PLAN_SENTINEL = "@@PI-PLAN@@"
+# 执行模式下"计划未完成"最多强推几次（有界，防死循环）
+PLAN_ENFORCE_NUDGES = int(os.environ.get("PLAN_ENFORCE_NUDGES", "3"))
 
 # 用户钩子（hooks.json）与权限规则（permissions.json），均放 pi 安装目录；
 # 文件不存在时零开销。设 0 关闭对应层（内建防护不受影响）
