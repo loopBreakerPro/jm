@@ -582,6 +582,11 @@ class Api:
         key = self.create_session("agent", "ask")
         return {"ok": True, "key": key}
 
+    def run_review(self):
+        """GUI「审查」按钮：独立审查者（强模型+只读）复核最近改动。"""
+        import review
+        return review.run_review(self.workdir)
+
     def run_changes(self):
         """GUI「改动」面板：最近的文件改动（含 diff 摘要），供人工复核
         ——防 reward-hacking 的可见性入口（配合测试运行摘要警示）。"""
@@ -812,6 +817,7 @@ HTML = """<!DOCTYPE html>
         <option value="yolo">完全权限</option>
       </select>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
+      <button onclick="reviewChanges()" title="独立审查者复核最近改动（约1-2分钟）">审查</button>
       <button onclick="showChanges()" title="查看文件改动（人工复核）">改动</button>
       <button onclick="copyLog()" title="复制全部输出">复制</button>
       <button onclick="document.getElementById('imgfile').click()" title="附加图片（≤4MB，最多4张）">📷</button>
@@ -1139,6 +1145,18 @@ async function saveProv(){
     return;
   }
   hideForm(); renderProvs();
+}
+async function reviewChanges(){
+  add(['[审查中] 独立审查者（强模型+只读）正在复核最近改动，约 1~2 分钟…']);
+  const r = await pywebview.api.run_review();
+  if(r.verdict === 'PASS'){
+    add(['[审查结论] PASS —— ' + (r.issues ? '' : '未发现高信号问题。')]);
+  } else {
+    add(['[审查结论] ' + r.verdict + ' —— 建议阅读审查报告并要求修复，必要时 --undo 回滚。']);
+  }
+  if(r.text) add(r.text.split('
+'));
+  if(r.file) add(['[审查报告] ' + r.file]);
 }
 async function showChanges(){
   const list = await pywebview.api.run_changes();

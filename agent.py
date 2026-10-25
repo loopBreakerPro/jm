@@ -569,6 +569,15 @@ def main():
         return
     read_only = "--read-only" in argv
     argv = [a for a in argv if a != "--read-only"]
+    if "--review" in argv:                # 审查当前项目最近的改动（写/审分离）
+        argv.remove("--review")
+        import review
+        r = review.run_review(Path.cwd())
+        print(f"[审查] 结论: {r['verdict']}")
+        if r["file"]:
+            print(f"[审查] 详情: {r['file']}")
+        print(r["text"])
+        return
     if argv and argv[0] in ("--resume", "--last"):
         try:
             path = Path(argv[1]) if len(argv) > 1 and argv[0] == "--resume" \
