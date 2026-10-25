@@ -50,9 +50,12 @@ def _rel_time(ts: float) -> str:
 class AgentProcess:
     """以子进程方式驱动 CLI 引擎；流式收集输出行，识别审批提示。"""
 
-    def __init__(self, mode: str, cwd: Path):
+    def __init__(self, mode: str, cwd: Path, approval: str = "ask", readonly: bool = False):
         self.mode = mode                          # "agent" | "team"
         self.cwd = Path(cwd)
+        self.approval = approval                  # ask | yolo（会话级"完全权限"）
+        self.readonly = readonly                  # 仅可查看
+        self.title = "新会话"
         self.proc = None
         self.lines = deque(maxlen=4000)
         self.cursor = 0
@@ -64,6 +67,10 @@ class AgentProcess:
             argv = [sys.executable, "--pi-cli", self.mode]
         else:
             argv = [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
+        if self.readonly:
+            argv += ["--read-only"]
+        if self.approval == "yolo":
+            argv += ["--approval-mode", "yolo"]
         if getattr(self, "_resume_file", None):
             argv += ["--resume", self._resume_file]
             self._resume_file = None
@@ -96,6 +103,8 @@ class AgentProcess:
                 self.awaiting = False
 
     def send(self, text: str):
+        if self.title == "新会话" and text.strip():
+            self.title = text.strip().splitlines()[0][:26]   # 会话标题取首条任务
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.stdin.write(text + "\n")
@@ -134,7 +143,10 @@ class Api:
     """pywebview JS 桥。"""
 
     def __init__(self):
-        self.ap = None
+        self.sessions = {}               # 会话 key -> AgentProcess | None（惰性）
+        self.meta = {}                   # 会话 key -> {mode, approval, readonly}
+        self.active = None               # 当前显示/交互的会话 key
+        self._ctr = 0
         self.workdir = BASE_DIR
 
     # ---- 引擎控制 ----
@@ -206,7 +218,7 @@ class Api:
     def select_project(self, path):
         if Path(path).is_dir():
             self.workdir = Path(path)
-            self.new_session()               # 切项目即断开当前引擎，防串目录
+            self._clear_all_sessions()       # 切项目清空全部活动会话（引擎按项目隔离，防串目录）
             st = "trusted"
             if config.TRUST_ENABLE:
                 import trust as project_trust
@@ -229,28 +241,87 @@ class Api:
     def workdir_info(self):
         return {"path": str(self.workdir)}
 
-    def ensure(self, mode):
-        if self.ap is None or self.ap.mode != mode:
-            self.ap = AgentProcess(mode, self.workdir)
-        self.ap.cwd = self.workdir
-        self.ap.start()
+    def ensure(self, mode=None, approval=None, readonly=None):
+        """确保当前活动会话有引擎进程（惰性创建：首次发任务才真正启动）。"""
+        key = self.active
+        if key is None:
+            key = self.create_session(mode or "agent", approval or "ask")
+        meta = self.meta[key]
+        if self.sessions[key] is None:
+            m = mode or meta["mode"]
+            ap_mode = "readonly" if (readonly or meta.get("readonly")) else m
+            ap = AgentProcess("agent" if ap_mode == "readonly" else m, self.workdir,
+                              approval=approval or meta["approval"],
+                              readonly=bool(readonly or meta.get("readonly")))
+            self.sessions[key] = ap
+        ap = self.sessions[key]
+        ap.cwd = self.workdir
+        ap.start()
         return True
 
     def send(self, text):
-        if self.ap is None:
+        ap = self.sessions.get(self.active) if self.active else None
+        if ap is None:
             return {"ok": False, "msg": "引擎未启动"}
-        ok = self.ap.send(text)
+        ok = ap.send(text)
         return {"ok": ok, "msg": "" if ok else "引擎未运行"}
 
     def poll(self):
-        if self.ap is None:
+        ap = self.sessions.get(self.active) if self.active else None
+        if ap is None:
             return {"lines": [], "running": False, "awaiting": False}
-        return {"lines": self.ap.drain(),
-                "running": self.ap.running(),
-                "awaiting": self.ap.awaiting}
+        return {"lines": ap.drain(),
+                "running": ap.running(),
+                "awaiting": ap.awaiting}
 
     def stop(self):
-        return self.ap.stop() if self.ap else True
+        ap = self.sessions.get(self.active) if self.active else None
+        return ap.stop() if ap else True
+
+    # ---- 多会话共存 ----
+    def create_session(self, mode="agent", approval="ask", readonly=False):
+        """新建一个会话槽位（惰性启动）；已有会话继续运行，互不干扰。"""
+        self._ctr += 1
+        key = f"s{self._ctr}-{int(time.time()) % 100000}"
+        self.sessions[key] = None
+        self.meta[key] = {"mode": mode, "approval": approval, "readonly": readonly}
+        self.active = key
+        return key
+
+    def switch_session(self, key):
+        if key in self.sessions:
+            self.active = key
+            return {"ok": True}
+        return {"ok": False}
+
+    def close_session(self, key):
+        ap = self.sessions.pop(key, None)
+        self.meta.pop(key, None)
+        if ap:
+            ap.stop()
+        if self.active == key:
+            self.active = None
+        return {"ok": True}
+
+    def list_active(self):
+        out = []
+        for key, ap in self.sessions.items():
+            out.append({"key": key, "title": ap.title if ap else "新会话",
+                        "running": bool(ap and ap.running()),
+                        "awaiting": bool(ap and ap.awaiting),
+                        "mode": self.meta[key]["mode"],
+                        "approval": self.meta[key]["approval"],
+                        "readonly": self.meta[key].get("readonly", False),
+                        "current": key == self.active})
+        return out
+
+    def _clear_all_sessions(self):
+        for key in list(self.sessions):
+            ap = self.sessions.pop(key)
+            self.meta.pop(key, None)
+            if ap:
+                ap.stop()
+        self.active = None
 
     # ---- 会话管理 ----
     def list_sessions(self):
@@ -289,20 +360,22 @@ class Api:
         return out
 
     def load_session(self, file):
-        """把选定会话载入引擎：--resume <file>（重放为分叉会话，原文件不动）。"""
+        """把历史会话载入为一个**新的共存会话**：--resume 分叉，原文件与
+        其他活动会话都不受影响。"""
         if not Path(file).exists():
             return {"ok": False, "msg": "会话文件不存在"}
-        self.ap = AgentProcess(self.ap.mode if self.ap else "agent", self.workdir)
-        self.ap._resume_file = file          # start() 时作为首条输入喂给引擎
-        self.ap.start()
-        return {"ok": True}
+        key = self.create_session("agent", "ask")
+        ap = AgentProcess("agent", self.workdir)
+        ap._resume_file = file
+        ap.title = "（载入）" + Path(file).stem[-14:]
+        self.sessions[key] = ap
+        ap.start()
+        return {"ok": True, "key": key}
 
     def new_session(self):
-        """放弃当前会话，下次发任务时引擎全新启动。"""
-        if self.ap:
-            self.ap.stop()
-        self.ap = None
-        return {"ok": True}
+        """兼容旧调用：新建一个共存会话槽位。"""
+        key = self.create_session("agent", "ask")
+        return {"ok": True, "key": key}
 
     # ---- 版本与更新 ----
     def version(self):
@@ -371,7 +444,17 @@ HTML = """<!DOCTYPE html>
   #side .hd { display:flex; align-items:center; justify-content:space-between;
               padding:10px 12px 6px; font-size:12.5px; color:var(--dim); }
   #side .hd button { padding:2px 9px; font-size:12px; }
-  #proj { flex:1; overflow-y:auto; padding-bottom:12px; }
+  #proj { flex:1; overflow-y:auto; }
+  .a-item { display:flex; align-items:center; gap:6px; padding:6px 10px; cursor:pointer;
+            font-size:12.5px; border-left:3px solid transparent; }
+  .a-item:hover { background:var(--hover); }
+  .a-item.cur { background:var(--sel); border-left-color:var(--acc); }
+  .a-item .dot { color:var(--dim); flex:none; }
+  .a-item .dot.run { color:var(--ok); }
+  .a-item .dot.wait { color:var(--warn); }
+  .a-item .tt { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .a-item .cx { color:var(--dim); font-size:11px; padding:0 2px; }
+  .a-item .cx:hover { color:#cf222e; }
   .p-item { display:flex; align-items:center; gap:6px; padding:7px 10px 7px 8px;
             cursor:pointer; font-size:13px; user-select:none; }
   .p-item:hover { background:var(--hover); }
@@ -419,6 +502,10 @@ HTML = """<!DOCTYPE html>
 <div id="main">
   <div id="side">
     <div class="hd"><span>工作区</span><button onclick="pick()">＋ 打开项目</button></div>
+    <div class="hd" style="border-top:1px solid var(--line); margin-top:2px;"><span>进行中的会话</span>
+      <button onclick="newSess()">＋ 新会话</button></div>
+    <div id="active"></div>
+    <div class="hd"><span>历史会话</span></div>
     <div id="proj">
       <div id="empty">点击「＋ 打开项目」添加你的项目文件夹；<br><br>
         每个项目有自己的会话历史，点击会话即可带着上下文继续。</div>
@@ -431,6 +518,11 @@ HTML = """<!DOCTYPE html>
       <button class="n" onclick="answer('n')">拒绝</button></div>
     <div id="bar">
       <span id="status">空闲</span>
+      <select id="amode" title="会话权限模式（对新会话生效）">
+        <option value="ask">工作区内修改</option>
+        <option value="readonly">仅可查看</option>
+        <option value="yolo">完全权限</option>
+      </select>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
       <button onclick="stopAll()">停止</button>
       <button onclick="send()">发送</button>
@@ -486,7 +578,7 @@ async function send(){
   const t = document.getElementById('input');
   const text = t.value.trim(); if(!text) return;
   stick = true;
-  if(!awaiting){ await pywebview.api.ensure(document.getElementById('mode').value); }
+  if(!awaiting){ await pywebview.api.ensure(); }
   await pywebview.api.send(text); t.value = ''; tick();
 }
 async function answer(c){ await pywebview.api.send(c); }
@@ -534,10 +626,41 @@ async function loadSess(file){
   add([r.ok ? '[已载入会话（分叉副本，原会话不动）]' : '[载入失败] ' + r.msg]);
 }
 async function newSess(){
-  await pywebview.api.new_session();
+  const key = await pywebview.api.create_session(
+    document.getElementById('mode').value,
+    document.getElementById('amode').value,
+    document.getElementById('amode').value === 'readonly');
   log.innerHTML = ''; stick = true;
-  add(['[新会话] 引擎将在下一条任务发送时启动。']);
-  refreshProjects();
+  const m = document.getElementById('amode').value;
+  add(['[新会话] 权限模式：' + (m==='readonly'?'仅可查看':m==='yolo'?'完全权限':'工作区内修改') + '。发送任务后启动。']);
+  refreshActive();
+}
+async function refreshActive(){
+  const list = await pywebview.api.list_active();
+  const box = document.getElementById('active'); box.innerHTML = '';
+  for(const s of list){
+    const d = document.createElement('div');
+    d.className = 'a-item' + (s.current ? ' cur' : '');
+    d.innerHTML = '<span class="dot"></span><span class="tt"></span><span class="cx" title="结束并移除">✕</span>';
+    d.querySelector('.dot').textContent = s.awaiting ? '⏸' : (s.running ? '●' : '○');
+    if(s.awaiting) d.querySelector('.dot').className = 'dot wait';
+    else if(s.running) d.querySelector('.dot').className = 'dot run';
+    d.querySelector('.tt').textContent = s.title;
+    d.title = (s.mode==='team'?'团队':'单智能体') + ' · ' +
+      (s.readonly ? '仅可查看' : s.approval==='yolo' ? '完全权限' : '工作区内修改');
+    d.onclick = async function(){
+      await pywebview.api.switch_session(s.key);
+      log.innerHTML = ''; stick = true;
+      add(['[已切换会话] ' + s.title]);
+    };
+    d.querySelector('.cx').onclick = async function(ev){
+      ev.stopPropagation();
+      await pywebview.api.close_session(s.key);
+      add(['[已结束会话] ' + s.title]);
+      refreshActive();
+    };
+    box.appendChild(d);
+  }
 }
 async function checkUpdate(){
   const r = await pywebview.api.check_update();
@@ -614,7 +737,9 @@ window.addEventListener('pywebviewready', async function(){
   }
   setInterval(tick, 400);
   setInterval(refreshProjects, 4000);
+  setInterval(refreshActive, 2000);
   refreshProjects();
+  refreshActive();
 });
 </script></body></html>"""
 

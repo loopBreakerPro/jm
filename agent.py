@@ -436,8 +436,11 @@ class CodingAgent:
                     if kind == "ask":
                         if self.toolset.role == "worker":
                             return (f"被权限规则拦截（ask 规则对子代理等同拒绝）: {detail}")
-                        if input(f"⚠ 权限规则要求确认 [y/N] {name}（{detail}）\n> "
-                                 ).strip().lower() not in ("y", "yes"):
+                        if config.APPROVAL_MODE == "yolo":
+                            journal.log_event(self.name, "tool", tool=name,
+                                              ok=True, note="yolo auto-approve ask")
+                        elif input(f"⚠ 权限规则要求确认 [y/N] {name}（{detail}）\n> "
+                                   ).strip().lower() not in ("y", "yes"):
                             journal.log_event(self.name, "tool", tool=name,
                                               ok=False, error="ask declined")
                             return "用户拒绝了该命令，未执行"
@@ -482,6 +485,11 @@ class CodingAgent:
 def main():
     config.force_utf8_stdio()      # 管道/冻结环境下 stdin 默认 GBK，读 GUI 输入会乱码
     argv = sys.argv[1:]
+    if "--approval-mode" in argv:  # 会话级审批模式：ask（默认）/ yolo（完全权限）
+        i = argv.index("--approval-mode")
+        mode_val = argv[i + 1] if len(argv) > i + 1 else "ask"
+        config.APPROVAL_MODE = "yolo" if mode_val == "yolo" else "ask"
+        argv = argv[:i] + argv[i + 2:]
     # Codex 风格的 -C/--cd：切到目标项目文件夹工作（智能体根目录=该文件夹，
     # 项目指令 AGENTS.md、.gitignore 等随目录生效）
     if argv and argv[0] in ("-C", "--cd"):

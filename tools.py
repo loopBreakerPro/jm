@@ -142,6 +142,13 @@ _SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
 _BOM = b"\xef\xbb\xbf"
 
 
+def _confirm(prompt: str) -> bool:
+    """审批确认：yolo 模式自动批准（会话级"完全权限"），否则人工应答。"""
+    if config.APPROVAL_MODE == "yolo":
+        return True
+    return input(prompt).strip().lower() in ("y", "yes")
+
+
 def _kill_tree(pid: int) -> None:
     """杀掉整个进程树（shell=True 时 subprocess 只杀外层 shell，孙进程会残留）。"""
     try:
@@ -327,7 +334,7 @@ class Toolset:
         if self.role == "worker":
             return ("已拦截：子代理不得修改已有测试文件（防止'改测试凑通过'）。"
                     "请新建测试文件，或在报告中说明需要人工处理。")
-        if input(f"⚠ 即将修改已有测试文件 {p.name}，确认？[y/N]\n> ").strip().lower() not in ("y", "yes"):
+        if not _confirm(f"⚠ 即将修改已有测试文件 {p.name}，确认？[y/N]\n> "):
             return "用户拒绝修改测试文件，未执行"
         return None
 
@@ -588,15 +595,14 @@ class Toolset:
             journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
             return guard
         if _INSTALL_CMD.search(cmd) and self.role == "main":
-            if input(f"⚠ 变更依赖，确认执行？[y/N] {cmd}\n> ").strip().lower() not in ("y", "yes"):
+            if not _confirm(f"⚠ 变更依赖，确认执行？[y/N] {cmd}\n> "):
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
                 return "用户拒绝了该命令，未执行"
         if self._is_dangerous(cmd):
             if self.role == "worker":
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
                 return "已拦截：子代理无权执行危险命令。请用安全的方式完成任务。"
-            answer = input(f"⚠ 危险命令，确认执行？[y/N] {cmd}\n> ").strip().lower()
-            if answer not in ("y", "yes"):
+            if not _confirm(f"⚠ 危险命令，确认执行？[y/N] {cmd}\n> "):
                 journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
                 return "用户拒绝了该命令，未执行"
         kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
