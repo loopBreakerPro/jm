@@ -105,12 +105,13 @@ class AgentProcess:
                     self.lines.append("(引擎已退出)")
                 self.awaiting = False
 
-    def send(self, text: str):
+    def send(self, text: str, raw: bool = False):
         if self.title == "新会话" and text.strip():
             self.title = text.strip().splitlines()[0][:26]   # 会话标题取首条任务
         if self.proc and self.proc.poll() is None:
             try:
-                self.proc.stdin.write(text + "\n")
+                payload = text if raw else config.TASK_SENTINEL + json.dumps(text)
+                self.proc.stdin.write(payload + "\n")
                 self.proc.stdin.flush()
             except Exception:
                 return False
@@ -625,7 +626,9 @@ HTML = """<!DOCTYPE html>
   #empty { padding:14px 12px; font-size:12px; color:var(--dim); line-height:1.7; }
   #chat { flex:1; display:flex; flex-direction:column; overflow:hidden; }
   #log { flex:1; overflow-y:auto; padding:14px 16px; font:12.5px/1.7 Consolas,monospace;
-         white-space:pre-wrap; word-break:break-all; background:var(--bg); }
+         white-space:pre-wrap; word-break:break-all; background:var(--bg);
+         user-select:text; -webkit-user-select:text; cursor:text; }
+  #input, .s-item .t, .prov .nm { user-select:text; -webkit-user-select:text; }
   #log .in { color:var(--acc); } #log .err { color:var(--warn); }
   #bar { display:flex; gap:8px; padding:10px 14px; background:var(--panel);
          border-top:1px solid var(--line); align-items:center; }
@@ -698,6 +701,7 @@ HTML = """<!DOCTYPE html>
         <option value="yolo">完全权限</option>
       </select>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
+      <button onclick="copyLog()" title="复制全部输出">复制</button>
       <button onclick="stopAll()">停止</button>
       <button onclick="send()">发送</button>
     </div>
@@ -788,7 +792,7 @@ async function send(){
   if(!awaiting){ await pywebview.api.ensure(); }
   await pywebview.api.send(text); t.value = ''; tick();
 }
-async function answer(c){ await pywebview.api.send(c); }
+async function answer(c){ await pywebview.api.answer(c); }
 async function pick(){
   const r = await pywebview.api.pick_folder();
   if(r.error){ add(['[打开项目失败] ' + r.error]); return; }
@@ -975,6 +979,29 @@ async function checkUpdate(){
     if(confirm(r.msg + ' 前往下载页？')) window.open(r.url);
   }
 }
+function copyLog(){
+  const text = log.innerText;
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(
+      function(){ add(['[已复制输出到剪贴板]']); },
+      function(){ fallbackCopy(text); });
+  } else { fallbackCopy(text); }
+}
+function fallbackCopy(text){
+  const ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); add(['[已复制输出到剪贴板]']); }
+  catch(e) { add(['[复制失败] ' + e]); }
+  document.body.removeChild(ta);
+}
+log.addEventListener('keydown', function(e){
+  if((e.ctrlKey || e.metaKey) && e.key === 'a'){
+    e.preventDefault();
+    const range = document.createRange();
+    range.selectNodeContents(log);
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+  }
+});
 function stopAll(){
   pywebview.api.stop().then(function(){ add(['[已停止当前引擎进程树]']); });
 }
@@ -1056,7 +1083,8 @@ def run_window():
     import webview
     api = Api()
     webview.create_window(f"pi · 编码智能体 v{config.VERSION}", html=HTML,
-                          js_api=api, width=1100, height=780, min_size=(820, 560))
+                          js_api=api, width=1100, height=780, min_size=(820, 560),
+                          easy_drag=False)
     if os.environ.get("PI_AUTOCLOSE"):            # 烟雾测试：几秒后自动关窗
         import threading
 

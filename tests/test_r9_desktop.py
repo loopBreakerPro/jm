@@ -33,7 +33,7 @@ def test_approval_roundtrip(tmp_path):
         ap.drain()
         time.sleep(0.1)
     assert ap.awaiting                              # [y/N] 提示被识别
-    assert ap.send("y")                             # 批准按钮 → 引擎 stdin
+    assert ap.send("y", raw=True)                    # 批准按钮 → 引擎 stdin（原始通道）
     assert not ap.awaiting                          # 应答后等待状态复位
     deadline = time.time() + 15
     lines = []

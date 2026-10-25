@@ -20,7 +20,7 @@ from pathlib import Path
 
 import config
 import snapshot
-from agent import CodingAgent
+from agent import CodingAgent, parse_task_line
 from redact import redact, strip_surrogates
 from tools import Toolset
 
@@ -310,7 +310,7 @@ def main():
         try:
             while True:
                 try:
-                    task = input("\n任务> ").strip()
+                    task = parse_task_line(input("\n任务> ")).strip()
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not task or task.lower() in ("exit", "quit"):

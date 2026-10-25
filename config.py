@@ -27,6 +27,11 @@ PERMISSIONS_ENABLE = os.environ.get("PERMISSIONS_ENABLE", "1") != "0"
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "0"))
 
 
+# GUI → 引擎的任务传输协议：多行任务经 JSON 转义为单行（input() 只能读单行），
+# 哨兵前缀标识协议行；普通终端输入不含哨兵，完全向后兼容
+TASK_SENTINEL = "@@PI-TASK@@"
+
+
 def force_utf8_stdio():
     """入口统一强制标准流 UTF-8。必须三个流都设：
     - stdout/stderr：PyInstaller windowed bootloader 剥离 PYTHON* 环境变量，

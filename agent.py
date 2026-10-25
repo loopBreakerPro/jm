@@ -36,6 +36,23 @@ from compact import estimate_size, maybe_compact
 from redact import redact, strip_surrogates
 from tools import Toolset
 
+TASK_SENTINEL = config.TASK_SENTINEL
+
+
+def parse_task_line(line: str) -> str:
+    """解析任务输入行。GUI 通过「哨兵 + JSON」单行协议发送多行任务
+    （引擎的 input() 只能读单行，多行任务必须转义承载，否则只剩第一行——
+    曾导致 GUI 多行任务正文全部丢失）；普通终端输入不含哨兵，原样返回。"""
+    if line.startswith(TASK_SENTINEL):
+        try:
+            task = json.loads(line[len(TASK_SENTINEL):])
+            if isinstance(task, str) and task.strip():
+                return task
+        except ValueError:
+            pass
+        return line[len(TASK_SENTINEL):]          # 协议损坏时退回原文，不静默丢内容
+    return line
+
 # 项目指令文件（按顺序取第一个存在的），类似 Claude Code 的 CLAUDE.md / Codex 的 AGENTS.md
 _INSTRUCTION_FILES = ("AGENTS.md", "agents.md", "CLAUDE.md", "PI.md")
 # 指令文本中"像文件路径"的引用（用于过时引用检测）
@@ -540,7 +557,7 @@ def main():
             print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，exit 退出。")
             while True:
                 try:
-                    task = input("\n任务> ").strip()
+                    task = parse_task_line(input("\n任务> ")).strip()
                 except (EOFError, KeyboardInterrupt):
                     break
                 if not task or task.lower() in ("exit", "quit"):
