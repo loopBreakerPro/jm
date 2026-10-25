@@ -299,10 +299,22 @@ class CodingAgent:
         if self.session_file:
             session.append_event(self.session_file, {"type": "msg", "msg": msg})
 
+    def _emit_status(self, state: str) -> None:
+        """通知界面当前活动状态（thinking/idle）——GUI 显示旋转指示器。
+
+        没有这个信号时，模型等 API 响应期间界面完全静止，看起来像卡死。"""
+        if _stdout_is_tty():
+            return
+        try:
+            print(config.STATUS_SENTINEL + json.dumps({"state": state}), flush=True)
+        except Exception:
+            pass
+
     def _chat(self):
         """带指数退避的模型调用：429/网络抖动重试，重试耗尽才抛出。
         默认流式：增量文本经 @@PI-DELTA@@ 协议行实时输出（GUI 打字机渲染、
         终端直接打印），返回与非流式形态一致（choices[0].message / usage）。"""
+        self._emit_status("thinking")
         delay, last = 1.0, None
         for attempt in range(config.API_RETRIES):
             try:
@@ -348,6 +360,9 @@ class CodingAgent:
                 d = getattr(ch, "delta", None)
                 if d is None:
                     continue
+                think = getattr(d, "reasoning_content", None)
+                if think and not tty:
+                    print(config.THINK_SENTINEL + json.dumps(think), flush=True)
                 piece = getattr(d, "content", None)
                 if piece:
                     content += piece
@@ -671,6 +686,7 @@ class CodingAgent:
             pass
 
     def _log_end(self, status, turns, t0, tokens_in, tokens_out):
+        self._emit_status("idle")
         fields = {"status": status, "turns": turns,
                   "wall_ms": int((time.monotonic() - t0) * 1000),
                   "file_changes": self.toolset.file_changes,

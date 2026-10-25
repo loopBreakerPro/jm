@@ -117,3 +117,31 @@ def test_compound_state_in_plan_status_reminder(tmp_path, monkeypatch, config_mo
     a._plan_gate_before_turn()
     joined = "\n".join(str(m.get("content")) for m in a.messages)
     assert "进度 1/2" in joined and "第二步" in joined
+
+
+def test_status_and_think_events_wired():
+    """活动指示器：引擎发 thinking/idle，界面解析 STATUS/THINK 并渲染。"""
+    import app as A
+    src = open(A.__file__, encoding="utf-8").read()
+    assert "@@PI-STATUS@@" in A.HTML and "@@PI-THINK@@" in A.HTML
+    assert "activityStart" in A.HTML and "showThink" in A.HTML
+    # 哨兵切片必须用常量长度（曾因硬编码 12 vs 11 导致工具事件解析失败）
+    assert "l.slice(ti + TOOL.length)" in A.HTML
+    assert "l.slice(ti + 12)" not in A.HTML
+
+
+def test_engine_emits_thinking_and_idle(tmp_path, monkeypatch, config_module, capsys):
+    """每次调用模型前发 thinking；任务终止时发 idle（否则界面永远转）。"""
+    monkeypatch.chdir(tmp_path)
+    config_module.SESSION_AUTOSAVE = False
+    trust.set_trust(tmp_path, True)
+    a = CodingAgent(toolset=Toolset(tmp_path, "main", name="m"))
+    a.close()
+    a._stdout_is_tty = lambda: False
+    from types import SimpleNamespace
+    a._chat = lambda: SimpleNamespace(pi_streamed=True, choices=[SimpleNamespace(
+        message=SimpleNamespace(content="完成", tool_calls=None))])
+    a.run("x", max_turns=2)
+    out = capsys.readouterr().out
+    assert config.STATUS_SENTINEL + '{"state": "thinking"}' in out or "thinking" in out
+    assert '"idle"' in out

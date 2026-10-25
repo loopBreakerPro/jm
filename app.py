@@ -843,6 +843,12 @@ HTML = """<!DOCTYPE html>
           font-size:12px; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.15); }
   #jump:hover { background:var(--sel); }
   #jump .dotp { width:8px; height:8px; border-radius:50%; background:var(--acc); }
+  #activity { color:var(--acc); font-size:12px; min-width:120px;
+              font-variant-numeric:tabular-nums; }
+  #thinkbox { display:none; background:#fbfbfc; border-bottom:1px solid var(--line);
+              padding:6px 14px; font:11.5px/1.6 Consolas,monospace; color:var(--dim);
+              max-height:140px; overflow-y:auto; white-space:pre-wrap; }
+  #thinkbox .tlabel { color:var(--acc); font-weight:600; }
   #planbox { display:none; background:var(--panel); border-bottom:1px solid var(--line);
              padding:8px 14px; font-size:12.5px; max-height:180px; overflow-y:auto; }
   #planbox .plan-head { font-weight:600; margin-bottom:4px; color:var(--fg); }
@@ -965,6 +971,7 @@ HTML = """<!DOCTYPE html>
   </div>
   <div id="chat">
     <div id="planbox"></div>
+    <div id="thinkbox"></div>
     <div style="position:relative; flex:1; display:flex; overflow:hidden;">
     <div id="log"></div>
     <div id="jump" onclick="jumpToLast()" title="回到我上一条消息">
@@ -976,6 +983,7 @@ HTML = """<!DOCTYPE html>
       <button class="n" onclick="answer('n')">拒绝</button></div>
     <div id="imgs"></div>
   <div id="bar">
+      <span id="activity"></span>
       <span id="status">空闲</span>
       <select id="amode" title="会话权限模式（对新会话生效）">
         <option value="ask">工作区内修改</option>
@@ -1081,6 +1089,9 @@ function jumpToLast(){
 let lastUserEl = null;
 let streamEl = null;                             // 当前流式增量块（打字机）
 const DELTA = '@@PI-DELTA@@';
+const TOOL = '@@PI-TOOL@@';
+const STATUS = '@@PI-STATUS@@';
+const THINK = '@@PI-THINK@@';
 function handleLine(l){
   // 引擎提示符（"任务> "）在管道模式无回显换行，协议行可能挂在它后面 → 先剥离
   l = l.replace(/^\s*任务>\s?/, '');
@@ -1090,6 +1101,7 @@ function handleLine(l){
   if(di >= 0 && (ti < 0 || di < ti)){
     let chunk = '';
     try { chunk = JSON.parse(l.slice(di + DELTA.length)); } catch(e) { return; }
+    hideThink(); activityStart('正在输出');
     if(!streamEl){
       streamEl = document.createElement('div');
       streamEl.className = 'stream';
@@ -1100,9 +1112,23 @@ function handleLine(l){
   }
   if(streamEl){ streamEl = null; }               // 非增量行 = 本轮流式结束
   if(l.indexOf('@@PI-PLAN@@') >= 0){ refreshPlan(); return; }
+  if(l.indexOf('@@PI-STATUS@@') >= 0){
+    let st = null;
+    try { st = JSON.parse(l.slice(l.indexOf(STATUS) + STATUS.length)); } catch(e) { return; }
+    if(st.state === 'thinking'){ activityStart('正在思考'); }
+    else if(st.state === 'idle'){ activityStop(); hideThink(); }
+    return;
+  }
+  if(l.indexOf('@@PI-THINK@@') >= 0){
+    activityStart('正在思考');
+    try { showThink(JSON.parse(l.slice(l.indexOf(THINK) + THINK.length))); } catch(e) {}
+    return;
+  }
   if(ti >= 0){
     let ev = null;
-    try { ev = JSON.parse(l.slice(ti + 12)); } catch(e) { return; }
+    try { ev = JSON.parse(l.slice(ti + TOOL.length)); } catch(e) { return; }
+    activityStart('执行 ' + ev.tool);
+    hideThink();
     const det = document.createElement('details');
     det.className = 'toolcall';
     const sum = document.createElement('summary');
@@ -1128,6 +1154,42 @@ function add(lines){
   if(!lines.length) return;
   for(const l of lines) handleLine(l);
   if(stick) log.scrollTop = log.scrollHeight;
+}
+const SPIN = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
+let actTimer = null, actLabel = '', actStart = 0, actSpin = 0, thinkText = '';
+function activityStart(label){
+  actLabel = label;
+  if(!actStart) actStart = Date.now();
+  renderActivity();
+  if(!actTimer) actTimer = setInterval(renderActivity, 110);
+}
+function renderActivity(){
+  const el = document.getElementById('activity');
+  if(!actStart){ el.textContent = ''; return; }
+  actSpin = (actSpin + 1) % SPIN.length;
+  const secs = Math.floor((Date.now() - actStart) / 1000);
+  el.textContent = SPIN[actSpin] + ' ' + actLabel + (secs >= 1 ? ' ' + secs + 's' : '');
+}
+function activityStop(){
+  if(actTimer){ clearInterval(actTimer); actTimer = null; }
+  actStart = 0; actLabel = ''; actSpin = 0;
+  document.getElementById('activity').textContent = '';
+}
+function showThink(text){
+  const box = document.getElementById('thinkbox');
+  thinkText = (thinkText + text).slice(-4000);      // 只保留最近 4000 字符
+  box.style.display = 'block';
+  box.textContent = '';
+  const lab = document.createElement('span');
+  lab.className = 'tlabel';
+  lab.textContent = '正在思考';
+  box.appendChild(lab);
+  box.appendChild(document.createTextNode(String.fromCharCode(10) + thinkText));
+  box.scrollTop = box.scrollHeight;
+}
+function hideThink(){
+  const box = document.getElementById('thinkbox');
+  box.style.display = 'none'; box.textContent = ''; thinkText = '';
 }
 function setStatus(r){
   const s = document.getElementById('status');
@@ -1174,6 +1236,7 @@ async function send(){
   if(!awaiting){ await pywebview.api.ensure(); }
   const imgs = pendingImages.slice();
   pendingImages = []; renderImgs();
+  activityStart('已发送，等待模型');
   await pywebview.api.send(text, JSON.stringify(imgs));
   t.value = ''; tick();
 }

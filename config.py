@@ -25,6 +25,10 @@ DELTA_SENTINEL = "@@PI-DELTA@@"
 TOOL_SENTINEL = "@@PI-TOOL@@"
 # 计划事件行：界面据此刷新计划卡片
 PLAN_SENTINEL = "@@PI-PLAN@@"
+# 活动状态事件（thinking/idle）：界面据此显示旋转指示器
+STATUS_SENTINEL = "@@PI-STATUS@@"
+# 推理内容增量（deepseek-reasoner 等返回 reasoning_content 时）
+THINK_SENTINEL = "@@PI-THINK@@"
 # 执行模式下"计划未完成"最多强推几次（有界，防死循环）
 PLAN_ENFORCE_NUDGES = int(os.environ.get("PLAN_ENFORCE_NUDGES", "3"))
 
