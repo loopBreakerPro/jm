@@ -38,3 +38,18 @@ def scan_secrets(text: str):
     hits = [name for name, rx, _ in _RULES if rx.search(text)]
     hits += [name for name, rx in _SCAN_ONLY if rx.search(text)]
     return hits
+
+
+def strip_surrogates(obj):
+    """递归剥离字符串中的未配对代理字符（\\ud800-\\udfff）。
+
+    模型偶发输出 lone surrogate（如 \\udc80），json.dumps(ensure_ascii=False) 不报错，
+    但写入 UTF-8 文件时抛 UnicodeEncodeError: surrogates not allowed——曾导致引擎
+    在会话持久化时崩溃（已取证）。encode('utf-8','ignore') 对合法字符无损。"""
+    if isinstance(obj, str):
+        return obj.encode("utf-8", "ignore").decode("utf-8")
+    if isinstance(obj, dict):
+        return {k: strip_surrogates(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [strip_surrogates(v) for v in obj]
+    return obj

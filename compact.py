@@ -24,7 +24,7 @@ import uuid
 from pathlib import Path
 
 import config
-from redact import redact
+from redact import redact, strip_surrogates
 from tools import REFUSAL_MARKERS as _PROTECTED_MARKERS
 
 COMPACT_MARK = "[已压缩]"
@@ -137,7 +137,8 @@ def _write_audit(name, messages, stats, protected_groups) -> None:
     audit_dir.mkdir(parents=True, exist_ok=True)
     fname = f"{ts}-{name}-{uuid.uuid4().hex[:6]}-original.json"
     (audit_dir / fname).write_text(
-        json.dumps(messages, ensure_ascii=False, indent=1), encoding="utf-8")
+        json.dumps(strip_surrogates(messages), ensure_ascii=False, indent=1),
+        encoding="utf-8")
     event = {"time": ts, "agent": name,
              "chars_before": stats["chars_before"], "chars_after": stats["chars_after"],
              "messages": stats["messages"], "folded_groups": stats["folded_groups"],

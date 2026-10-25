@@ -21,7 +21,7 @@ from pathlib import Path
 import config
 import snapshot
 from agent import CodingAgent
-from redact import redact
+from redact import redact, strip_surrogates
 from tools import Toolset
 
 WORKER_PROMPT = """你是一个子代理，在完全属于你的独立目录中工作（其他子代理和你互不影响）。
@@ -254,7 +254,7 @@ class TeamAgent:
         d = Path(config.SESSION_DIR)
         d.mkdir(parents=True, exist_ok=True)
         (d / "team-state.json").write_text(
-            json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            json.dumps(strip_surrogates(state), ensure_ascii=False), encoding="utf-8")
 
     @classmethod
     def resume(cls, path=None) -> "TeamAgent":

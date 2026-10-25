@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import config
-from redact import redact
+from redact import redact, strip_surrogates
 
 
 def log_event(agent: str, kind: str, **fields) -> None:
@@ -29,6 +29,6 @@ def log_event(agent: str, kind: str, **fields) -> None:
         pass
     rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "agent": agent, "kind": kind}
     for k, v in fields.items():
-        rec[k] = redact(v) if isinstance(v, str) else v
+        rec[k] = strip_surrogates(redact(v)) if isinstance(v, str) else v
     with open(fp, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")

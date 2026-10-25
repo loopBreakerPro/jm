@@ -31,7 +31,7 @@ import mcp
 import session
 import snapshot
 from compact import maybe_compact
-from redact import redact
+from redact import redact, strip_surrogates
 from tools import Toolset
 
 # 项目指令文件（按顺序取第一个存在的），类似 Claude Code 的 CLAUDE.md / Codex 的 AGENTS.md
@@ -341,13 +341,16 @@ class CodingAgent:
 
     @staticmethod
     def _assistant_to_dict(msg) -> dict:
-        """只保留必要字段，保证各类 OpenAI 兼容后端都能接受。"""
-        d = {"role": "assistant", "content": msg.content or ""}
+        """只保留必要字段，保证各类 OpenAI 兼容后端都能接受。
+        内容先剥离未配对代理字符——模型偶发输出的 lone surrogate 会在
+        会话持久化/审计写盘时炸掉 UTF-8 编码（已取证），在源头清理。"""
+        d = {"role": "assistant",
+             "content": strip_surrogates(msg.content or "")}
         if msg.tool_calls:
             d["tool_calls"] = [
                 {"id": c.id, "type": "function",
                  "function": {"name": c.function.name,
-                              "arguments": c.function.arguments}}
+                              "arguments": strip_surrogates(c.function.arguments)}}
                 for c in msg.tool_calls
             ]
         return d

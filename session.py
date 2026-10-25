@@ -12,6 +12,7 @@ from pathlib import Path
 
 import config
 from compact import validate_structure
+from redact import strip_surrogates
 
 VERSION = 1
 
@@ -23,6 +24,7 @@ def new_session_path(name: str = "agent") -> Path:
 
 
 def append_event(fp: Path, event: dict) -> None:
+    event = strip_surrogates(event)      # 模型输出的 lone surrogate 会让 UTF-8 写盘崩溃
     with open(fp, "a", encoding="utf-8") as f:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
