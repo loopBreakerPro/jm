@@ -438,35 +438,62 @@ HTML = """<!DOCTYPE html>
   </div>
 </div>
 <script>
+window.__jsErrors = [];
+window.onerror = function(msg, src, line){
+  var t = msg + ' @' + String(src || '').split('/').pop() + ':' + line;
+  window.__jsErrors.push(t);
+  try { add(['[界面脚本错误] ' + t]); } catch(_) {}
+  return true;
+};
+window.addEventListener('unhandledrejection', function(ev){
+  var m = (ev.reason && ev.reason.message) ? ev.reason.message : String(ev.reason);
+  window.__jsErrors.push(m);
+  try { add(['[界面调用失败] ' + m]); } catch(_) {}
+});
+</script>
+<script>
 let awaiting = false;
 let stick = true;
 let projects = [], selected = null;
 let expanded = new Set(), showAll = new Set();
 const PREVIEW = 5;
 const log = document.getElementById('log');
-log.addEventListener('scroll', ()=>{
+log.addEventListener('scroll', function(){
   stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
 });
-function add(lines){ if(!lines.length) return;
-  for(const l of lines){ const d=document.createElement('div');
-  if(l.startsWith('> ')) d.className='in'; log.appendChild(d); d.textContent=l; }
-  if(stick) log.scrollTop = log.scrollHeight; }
-function setStatus(r){ const s=document.getElementById('status');
-  s.textContent = awaiting?'待审批':(r?'运行中':'空闲'); s.className = r?'run':''; }
-async function tick(){ try{ const r = await pywebview.api.poll();
-  awaiting = r.awaiting; add(r.lines); setStatus(r.running);
-  document.getElementById('approve').style.display = r.awaiting?'flex':'none';
-  }catch(e){} }
-async function send(){ const t = document.getElementById('input');
+function add(lines){
+  if(!lines.length) return;
+  for(const l of lines){
+    const d = document.createElement('div');
+    if(l.indexOf('> ') === 0) d.className = 'in';
+    log.appendChild(d); d.textContent = l;
+  }
+  if(stick) log.scrollTop = log.scrollHeight;
+}
+function setStatus(r){
+  const s = document.getElementById('status');
+  s.textContent = awaiting ? '待审批' : (r ? '运行中' : '空闲');
+  s.className = r ? 'run' : '';
+}
+async function tick(){
+  try {
+    const r = await pywebview.api.poll();
+    awaiting = r.awaiting; add(r.lines); setStatus(r.running);
+    document.getElementById('approve').style.display = r.awaiting ? 'flex' : 'none';
+  } catch(e) {}
+}
+async function send(){
+  const t = document.getElementById('input');
   const text = t.value.trim(); if(!text) return;
   stick = true;
   if(!awaiting){ await pywebview.api.ensure(document.getElementById('mode').value); }
-  await pywebview.api.send(text); t.value=''; tick(); }
+  await pywebview.api.send(text); t.value = ''; tick();
+}
 async function answer(c){ await pywebview.api.send(c); }
 async function pick(){
   const r = await pywebview.api.pick_folder();
   if(r.error){ add(['[打开项目失败] ' + r.error]); return; }
-  if(!r.path) return;                       // 用户取消
+  if(!r.path) return;
   document.getElementById('folder').textContent = r.path;
   document.getElementById('folder').title = r.path;
   add(['[已打开项目] ' + r.path]);
@@ -477,99 +504,114 @@ async function selectProject(p){
   selected = p.path; expanded.add(p.path);
   const r = await pywebview.api.select_project(p.path);
   document.getElementById('folder').textContent = p.path;
-  log.innerHTML='';
+  log.innerHTML = '';
   if(r.ok && r.trust === 'unknown'){
-    if(confirm('首次在此项目使用 pi。\n\n信任「' + p.name + '」吗？\n其 AGENTS.md 等指令文件将注入系统提示词（可能影响智能体行为）。')){
+    const yes = confirm('首次在此项目使用 pi。信任「' + p.name + '」吗？其 AGENTS.md 等指令文件将注入系统提示词（可能影响智能体行为）。');
+    if(yes){
       await pywebview.api.trust_project(p.path, true);
-      add(['[已信任项目] ' + p.name + ' —— 项目指令将注入。']);
+      add(['[已信任项目] ' + p.name + '，项目指令将注入。']);
     } else {
       await pywebview.api.trust_project(p.path, false);
-      add(['[未信任] ' + p.name + ' —— AGENTS.md 不会注入（可随时重新选择项目修改）。']);
+      add(['[未信任] ' + p.name + '，AGENTS.md 不会注入。']);
     }
   } else if(r.ok && r.trust === 'untrusted'){
-    add(['[未信任项目] ' + p.name + ' —— AGENTS.md 未注入。']);
+    add(['[未信任项目] ' + p.name + '，AGENTS.md 未注入。']);
   }
   add(['[已切换到项目] ' + p.name]);
   refreshProjects();
 }
 async function removeProject(p, ev){
   ev.stopPropagation();
-  if(!confirm('从工作区列表移除「' + p.name + '」？（不会删除磁盘上的任何文件）')) return;
+  const yes = confirm('从工作区列表移除「' + p.name + '」？（不会删除磁盘上的任何文件）');
+  if(!yes) return;
   await pywebview.api.remove_project(p.path);
   if(selected === p.path) selected = null;
   refreshProjects();
 }
 async function loadSess(file){
-  log.innerHTML=''; stick = true;
+  log.innerHTML = ''; stick = true;
   const r = await pywebview.api.load_session(file);
   add([r.ok ? '[已载入会话（分叉副本，原会话不动）]' : '[载入失败] ' + r.msg]);
 }
 async function newSess(){
   await pywebview.api.new_session();
-  log.innerHTML=''; stick = true;
+  log.innerHTML = ''; stick = true;
   add(['[新会话] 引擎将在下一条任务发送时启动。']);
   refreshProjects();
 }
+async function checkUpdate(){
+  const r = await pywebview.api.check_update();
+  add(['[更新] ' + r.msg]);
+  if(r.status === 'update' && r.url){
+    if(confirm(r.msg + ' 前往下载页？')) window.open(r.url);
+  }
+}
+function stopAll(){
+  pywebview.api.stop().then(function(){ add(['[已停止当前引擎进程树]']); });
+}
 async function refreshProjects(){
-  try{ projects = await pywebview.api.list_projects(); }catch(e){ return; }
+  try { projects = await pywebview.api.list_projects(); } catch(e) { return; }
   if(!selected && projects.length){
     selected = projects[0].path;
     expanded.add(selected);
     await pywebview.api.select_project(selected);
     document.getElementById('folder').textContent = selected;
   }
-  const box = document.getElementById('proj'); box.innerHTML='';
+  const box = document.getElementById('proj'); box.innerHTML = '';
   if(!projects.length) return;
   for(const p of projects){
     const row = document.createElement('div');
-    row.className = 'p-item' + (p.path===selected?' sel':'');
+    row.className = 'p-item' + (p.path === selected ? ' sel' : '');
     const open = expanded.has(p.path);
-    row.innerHTML = '<span class="tw">'+(open?'▾':'▸')+'</span>'
-      + '<span class="ic">'+(open?'📂':'📁')+'</span>'
+    row.innerHTML = '<span class="tw">' + (open ? '▾' : '▸') + '</span>'
+      + '<span class="ic">' + (open ? '📂' : '📁') + '</span>'
       + '<span class="pn"></span><span class="cnt"></span>'
       + '<span class="rm" title="从列表移除">✕</span>';
     row.children[2].textContent = p.name;
     row.children[3].textContent = p.sessions || '';
-    row.onclick = ()=>selectProject(p);
-    row.children[4].onclick = (e)=>removeProject(p, e);
+    row.onclick = function(){ selectProject(p); };
+    row.children[4].onclick = function(ev){ removeProject(p, ev); };
     box.appendChild(row);
-    if(p.path===selected && open){
+    if(p.path === selected && open){
       const ss = await pywebview.api.list_sessions();
       const shown = showAll.has(p.path) ? ss : ss.slice(0, PREVIEW);
       for(const s of shown){
-        const it = document.createElement('div'); it.className='s-item';
+        const it = document.createElement('div'); it.className = 's-item';
         it.innerHTML = '<span class="t"></span><span class="r"></span>';
         it.children[0].textContent = s.title;
         it.children[1].textContent = s.rel;
         it.title = s.title + '（' + s.model + '）';
-        it.onclick = ()=>loadSess(s.file);
+        it.onclick = function(){ loadSess(s.file); };
         box.appendChild(it);
       }
       if(ss.length > PREVIEW && !showAll.has(p.path)){
-        const more = document.createElement('div'); more.className='more';
+        const more = document.createElement('div'); more.className = 'more';
         more.textContent = '展开其余 ' + (ss.length - PREVIEW) + ' 个会话';
-        more.onclick = ()=>{ showAll.add(p.path); refreshProjects(); };
+        more.onclick = function(){ showAll.add(p.path); refreshProjects(); };
         box.appendChild(more);
       }
       if(!ss.length){
-        const it = document.createElement('div'); it.className='s-item';
+        const it = document.createElement('div'); it.className = 's-item';
         it.innerHTML = '<span class="t" style="color:var(--dim)">尚无会话——发送第一条任务吧</span>';
         box.appendChild(it);
       }
     }
   }
 }
-async function checkUpdate(){ const r = await pywebview.api.check_update();
-  add(['[更新] ' + r.msg]);
-  if(r.status==='update' && r.url){ if(confirm(r.msg + '\\n\\n前往下载页？')) window.open(r.url); } }
-function stopAll(){ pywebview.api.stop().then(()=>add(['[已停止当前引擎进程树]'])); }
-document.getElementById('input').addEventListener('keydown', e=>{
-  if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
-window.addEventListener('pywebviewready', async ()=>{
-  document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
-  const e = await pywebview.api.env_check();
-  if(!e.has_key) add(['[配置缺失] 未找到 API_KEY：请把 .env 放到本程序同目录（'
-    + e.base_dir + '），可从 .env.example 复制后填入密钥，然后重启本程序。']);
+document.getElementById('input').addEventListener('keydown', function(e){
+  if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); }
+});
+window.addEventListener('pywebviewready', async function(){
+  try {
+    document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
+    const e = await pywebview.api.env_check();
+    if(!e.has_key){
+      add(['[配置缺失] 未找到 API_KEY：请把 .env 放到本程序同目录（' + e.base_dir + '），可从 .env.example 复制后填入密钥，然后重启本程序。']);
+    }
+  } catch(err) { add(['[初始化警告] ' + err]); }
+  if(window.__jsErrors.length){
+    add(['[启动脚本错误] ' + window.__jsErrors.join(' | ')]);
+  }
   setInterval(tick, 400);
   setInterval(refreshProjects, 4000);
   refreshProjects();
