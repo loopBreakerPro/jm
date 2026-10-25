@@ -49,8 +49,13 @@ class AgentProcess:
 
     def _argv(self):
         if getattr(sys, "frozen", False):
-            return [sys.executable, "--pi-cli", self.mode]
-        return [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
+            argv = [sys.executable, "--pi-cli", self.mode]
+        else:
+            argv = [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
+        if getattr(self, "_resume_file", None):
+            argv += ["--resume", self._resume_file]
+            self._resume_file = None
+        return argv
 
     def start(self):
         if self.proc and self.proc.poll() is None:
@@ -159,6 +164,41 @@ class Api:
     def stop(self):
         return self.ap.stop() if self.ap else True
 
+    # ---- 会话管理 ----
+    def list_sessions(self):
+        """列出工作目录下的历史会话（最新在前）。"""
+        d = self.workdir / "sessions"
+        out = []
+        if d.exists():
+            for f in sorted(d.glob("session-*.jsonl"),
+                            key=lambda p: p.stat().st_mtime, reverse=True)[:30]:
+                try:
+                    meta = json.loads(f.read_text(encoding="utf-8").splitlines()[0])
+                    n_lines = sum(1 for _ in open(f, encoding="utf-8"))
+                    out.append({"file": str(f), "name": meta.get("name", "agent"),
+                                "model": meta.get("model") or "", "lines": n_lines,
+                                "mtime": time.strftime("%m-%d %H:%M",
+                                                       time.localtime(f.stat().st_mtime))})
+                except Exception:
+                    continue
+        return out
+
+    def load_session(self, file):
+        """把选定会话载入引擎：--resume <file>（重放为分叉会话，原文件不动）。"""
+        if not Path(file).exists():
+            return {"ok": False, "msg": "会话文件不存在"}
+        self.ap = AgentProcess(self.ap.mode if self.ap else "agent", self.workdir)
+        self.ap._resume_file = file          # start() 时作为首条输入喂给引擎
+        self.ap.start()
+        return {"ok": True}
+
+    def new_session(self):
+        """放弃当前会话，下次发任务时引擎全新启动。"""
+        if self.ap:
+            self.ap.stop()
+        self.ap = None
+        return {"ok": True}
+
     # ---- 版本与更新 ----
     def version(self):
         return config.VERSION
@@ -219,6 +259,20 @@ HTML = """<!DOCTYPE html>
   select,button { background:#1d2630; color:var(--fg); border:1px solid var(--line);
                   border-radius:6px; padding:6px 12px; cursor:pointer; font-size:13px; }
   button:hover { border-color:var(--acc); }
+  #main { flex:1; display:flex; overflow:hidden; }
+  #side { width:210px; background:var(--panel); border-right:1px solid var(--line);
+          display:flex; flex-direction:column; }
+  #side .hd { display:flex; align-items:center; justify-content:space-between;
+              padding:8px 10px; border-bottom:1px solid var(--line); font-size:12.5px; }
+  #side .hd button { padding:3px 8px; font-size:12px; }
+  #sess { flex:1; overflow-y:auto; }
+  .s-item { padding:7px 10px; border-bottom:1px solid var(--line); cursor:pointer;
+            font-size:12px; }
+  .s-item:hover { background:#1d2630; }
+  .s-item .t { color:var(--fg); overflow:hidden; text-overflow:ellipsis;
+               white-space:nowrap; }
+  .s-item .m { color:var(--dim); font-size:11px; margin-top:2px; }
+  #chat { flex:1; display:flex; flex-direction:column; overflow:hidden; }
   #folder { color:var(--dim); font-size:12px; flex:1; overflow:hidden;
             text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left;}
   #log { flex:1; overflow-y:auto; padding:12px 14px; font:12.5px/1.65 Consolas,monospace;
@@ -244,15 +298,23 @@ HTML = """<!DOCTYPE html>
   <button onclick="checkUpdate()">检查更新</button>
   <span id="folder" title=""></span>
 </header>
-<div id="log"></div>
-<div id="approve"><span>⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
-  <button class="y" onclick="answer('y')">批准</button>
-  <button class="n" onclick="answer('n')">拒绝</button></div>
-<div id="bar">
-  <span id="status">空闲</span>
-  <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
-  <button onclick="stopAll()">停止</button>
-  <button onclick="send()">发送</button>
+<div id="main">
+  <div id="side">
+    <div class="hd"><span>历史会话</span><button onclick="newSess()">＋新会话</button></div>
+    <div id="sess"></div>
+  </div>
+  <div id="chat">
+    <div id="log"></div>
+    <div id="approve"><span>⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
+      <button class="y" onclick="answer('y')">批准</button>
+      <button class="n" onclick="answer('n')">拒绝</button></div>
+    <div id="bar">
+      <span id="status">空闲</span>
+      <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
+      <button onclick="stopAll()">停止</button>
+      <button onclick="send()">发送</button>
+    </div>
+  </div>
 </div>
 <script>
 let awaiting = false;
@@ -277,6 +339,29 @@ async function send(){ const t = document.getElementById('input');
   if(!awaiting){ await pywebview.api.ensure(document.getElementById('mode').value); }
   await pywebview.api.send(text); t.value=''; tick(); }
 async function answer(c){ await pywebview.api.send(c); }
+async function refreshSessions(){
+  const list = await pywebview.api.list_sessions();
+  const box = document.getElementById('sess'); box.innerHTML='';
+  for(const s of list){
+    const d = document.createElement('div'); d.className='s-item';
+    d.innerHTML = '<div class="t"></div><div class="m"></div>';
+    d.children[0].textContent = `${s.name} · ${s.lines}条`;
+    d.children[1].textContent = `${s.mtime} ${s.model}`;
+    d.onclick = ()=>loadSess(s.file);
+    box.appendChild(d);
+  }
+}
+async function loadSess(file){
+  log.innerHTML=''; stick = true;
+  const r = await pywebview.api.load_session(file);
+  add([r.ok ? '[已载入会话（分叉副本，原会话不动）]' : '[载入失败] ' + r.msg]);
+}
+async function newSess(){
+  await pywebview.api.new_session();
+  log.innerHTML=''; stick = true;
+  add(['[新会话] 引擎将在下一条任务发送时启动。']);
+  refreshSessions();
+}
 async function pick(){ const p = await pywebview.api.pick_folder();
   document.getElementById('folder').textContent = p;
   document.getElementById('folder').title = p; add(['[已切换工作目录] ' + p]); }
@@ -295,6 +380,8 @@ window.addEventListener('pywebviewready', async ()=>{
     + e.base_dir + '），可从 .env.example 复制后填入密钥，然后重启本程序。']);
   else add(['就绪。先"选择文件夹"定位到你的项目，然后输入任务。']);
   setInterval(tick, 400);
+  setInterval(refreshSessions, 3000);
+  refreshSessions();
 });
 </script></body></html>"""
 
