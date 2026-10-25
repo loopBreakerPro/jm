@@ -866,6 +866,8 @@ HTML = """<!DOCTYPE html>
             max-height:150px; overflow-y:auto; background:#fff; }
   #f_sugs .sug { padding:6px 10px; font-size:13px; cursor:pointer; }
   #f_sugs .sug:hover { background:var(--sel); color:var(--acc); }
+  .closebtn { padding:4px 12px; font-size:12.5px; border-color:var(--line); }
+  .closebtn:hover { border-color:#cf222e; color:#cf222e; }
   #chgs { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
           z-index:50; align-items:center; justify-content:center; }
   #chgs .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
@@ -931,7 +933,7 @@ HTML = """<!DOCTYPE html>
   <div class="card">
     <div style="display:flex; align-items:center; justify-content:space-between;">
       <h3>工作区内修改（人工复核）</h3>
-      <button onclick="document.getElementById('chgs').style.display='none'">✕</button>
+      <button class="closebtn" onclick="closeChanges()" title="关闭（Esc）">✕ 关闭</button>
     </div>
     <div class="hint">列出手动复核所需的最近改动。回滚用 <b>python agent.py --undo</b>。</div>
     <div id="chglist"></div>
@@ -941,7 +943,7 @@ HTML = """<!DOCTYPE html>
   <div class="card">
     <div style="display:flex; align-items:center; justify-content:space-between;">
       <h3>设置 · 模型提供商</h3>
-      <button onclick="closeSettings()" title="关闭" style="font-size:15px; padding:2px 10px;">✕</button>
+      <button class="closebtn" onclick="closeSettings()" title="关闭（Esc）">✕ 关闭</button>
     </div>
     <div class="hint">填入各提供商的 BASE_URL / API_KEY / 模型即可使用；点亮「使用中」的提供商对<b>新启动的会话</b>生效（运行中的会话不受影响）。配置保存在本程序同目录的 settings.json。</div>
     <div id="provs"></div>
@@ -1196,14 +1198,28 @@ function closeSettings(){
   document.getElementById('modal').style.display = 'none';
   hideForm();
 }
+function closeChanges(){
+  document.getElementById('chgs').style.display = 'none';
+}
+function anyOverlayOpen(){
+  return document.getElementById('modal').style.display === 'flex' ||
+         document.getElementById('chgs').style.display === 'flex';
+}
+function closeTopOverlay(){
+  const chg = document.getElementById('chgs');
+  if(chg.style.display === 'flex'){ closeChanges(); return; }
+  if(document.getElementById('modal').style.display === 'flex') closeSettings();
+}
+const _chgsEl = document.getElementById('chgs');
+if(_chgsEl) _chgsEl.addEventListener('click', function(e){
+  if(e.target === this) closeChanges();      // 点遮罩空白处关闭
+});
 const _modal = document.getElementById('modal');
 if(_modal) _modal.addEventListener('click', function(e){
   if(e.target === this) closeSettings();          // 只在点到遮罩本身时关闭
 });
 document.addEventListener('keydown', function(e){
-  if(e.key === 'Escape' && document.getElementById('modal').style.display === 'flex'){
-    closeSettings();
-  }
+  if(e.key === 'Escape' && anyOverlayOpen()) closeTopOverlay();
 });
 function hideForm(){
   document.getElementById('form').style.display = 'none';

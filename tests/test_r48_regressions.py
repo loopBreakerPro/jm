@@ -109,3 +109,15 @@ def test_new_session_still_warns_when_only_tests(tmp_path, monkeypatch, config_m
     ws.write_file("tests/test_a.py", "def test_a():\n    assert True\n")
     out = ws.run_command("python -m pytest tests -q")
     assert "reward hacking" in out
+
+
+def test_changes_modal_has_all_close_paths():
+    """改动面板必须有三种退出方式（曾只有一个小 ✕，用户找不到退出）。"""
+    import app as A
+    h = A.HTML
+    assert "closeChanges()" in h
+    assert "✕ 关闭" in h
+    # 背景点击
+    assert "_chgsEl.addEventListener('click'" in h
+    # Esc 统一关闭最上层弹层
+    assert "closeTopOverlay" in h and "anyOverlayOpen" in h
