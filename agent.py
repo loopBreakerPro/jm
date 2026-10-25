@@ -383,7 +383,8 @@ class CodingAgent:
                 measured_tokens=last_prompt_tokens,
                 growth=max(growth_samples) if growth_samples else None)
             progress_snap = (self.toolset.file_changes, self.toolset.successful_cmds,
-                             self.toolset.write_attempts, self.toolset.cmd_attempts)
+                             self.toolset.write_attempts, self.toolset.cmd_attempts,
+                             len(self.toolset.read_keys))
             try:
                 resp = self._chat()
             except Exception as e:
@@ -475,10 +476,12 @@ class CodingAgent:
                                        f"{task[:200]}\n当前进展是否偏离目标？已完成的部分是否已验证？"}
                 self.messages.append(reminder)
                 self._persist(reminder)
-            # 打转检测：本轮完全没有任何动作（未写、未执行命令）才视为无进展。
-            # 失败的编辑尝试和失败的基线命令都是活跃信号——修复流程不该被误杀
+            # 打转检测：本轮完全没有任何动作（未写、未执行命令、未探索新内容）
+            # 才视为无进展。失败的编辑/命令、读取新文件/新模式都是活跃信号——
+            # 修复流程和分析型任务（纯读代码找问题）都不该被误杀
             if (self.toolset.file_changes, self.toolset.successful_cmds,
-                    self.toolset.write_attempts, self.toolset.cmd_attempts) == progress_snap:
+                    self.toolset.write_attempts, self.toolset.cmd_attempts,
+                    len(self.toolset.read_keys)) == progress_snap:
                 stale_rounds += 1
             else:
                 stale_rounds = 0

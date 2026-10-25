@@ -52,6 +52,7 @@ def test_ptl_selfheal_retries_after_forced_compact(tmp_path, monkeypatch, config
         successful_cmds = 0
         write_attempts = 0
         cmd_attempts = 0
+        read_keys = set()
     a.toolset = _TS()
 
     saved = (config.CONTEXT_TOKENS, config.COMPACT_HIGH, config.AUDIT_ARCHIVE)
@@ -80,7 +81,7 @@ def test_ptl_gives_up_when_nothing_foldable(tmp_path, monkeypatch):
         calls["n"] += 1
         raise RuntimeError("prompt is too long")
     a._chat = fake_chat
-    class _TS: file_changes = 0; successful_cmds = 0; write_attempts = 0; cmd_attempts = 0
+    class _TS: file_changes = 0; successful_cmds = 0; write_attempts = 0; cmd_attempts = 0; read_keys = set()
     a.toolset = _TS()
     out = a.run("t")
     assert out is None and calls["n"] == 1            # 无可折叠组 → 不盲目重试，直接放弃

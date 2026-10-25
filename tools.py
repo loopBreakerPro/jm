@@ -261,6 +261,7 @@ class Toolset:
         self.successful_cmds = 0     # exit_code=0 的命令次数
         self.write_attempts = 0      # 写/改尝试次数（含失败：活跃度信号，防误杀修复流程）
         self.cmd_attempts = 0        # 命令执行尝试次数（含失败）
+        self.read_keys = set()       # 已探索集合（读文件/搜索模式）：分析型任务的活跃信号
         self.changed_paths = set()   # 本次会话成功写/改的文件（防 reward-hacking 可见性）
         self.reported_changes = set()  # 已在"测试运行摘要"里报告过的文件
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
@@ -463,6 +464,7 @@ class Toolset:
         limit = max(1, int(limit or 2000))
         text, bom, _ = self._read_text_meta(p)
         self._seen[p] = p.stat().st_mtime_ns
+        self.read_keys.add(f"read:{p.as_posix()}:{offset}")   # 探索进度：新区域才算新
         lines = text.splitlines()
         selected = lines[offset - 1: offset - 1 + limit]
         header = f"[{p} 共 {len(lines)} 行，显示第 {offset}~{offset + len(selected) - 1} 行"
@@ -780,11 +782,13 @@ class Toolset:
                               p.read_text(encoding="utf-8", errors="ignore"), re.M)
             if syms:
                 sym_lines.append(f"{rel}: {', '.join(syms[:15])}")
+        self.read_keys.add("repo_map")                   # 探索进度：首次总览算活跃
         return self._truncate("== 文件 ==\n" + "\n".join(rows)
                               + "\n\n== Python 顶层符号 ==\n" + "\n".join(sym_lines))
 
     def glob_files(self, pattern: str) -> str:
         """按通配符查找文件名，如 *.py、src/**/*.ts。"""
+        self.read_keys.add(f"glob:{pattern}")
         matches = sorted(p for p in self.root.glob(pattern)
                          if p.is_file() and self._searchable(p))
         if not matches:
@@ -795,6 +799,7 @@ class Toolset:
 
     def grep(self, pattern: str, glob: str = "**/*") -> str:
         """用正则搜索文件内容，返回 文件:行号:该行内容。"""
+        self.read_keys.add(f"grep:{pattern}")
         rx = re.compile(pattern)
         results = []
         for p in sorted(self.root.glob(glob)):
