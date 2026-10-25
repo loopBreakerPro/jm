@@ -32,6 +32,7 @@ import journal
 import mcp
 import session
 import snapshot
+import subprocess
 import trust as project_trust
 from compact import estimate_size, maybe_compact
 from redact import redact, strip_surrogates
@@ -637,6 +638,38 @@ def main():
         return
     read_only = "--read-only" in argv
     argv = [a for a in argv if a != "--read-only"]
+    if "--build-image" in argv:            # 构建沙箱镜像（需要 Docker + 源码）
+        argv.remove("--build-image")
+        import sandbox
+        try:
+            print(sandbox.build_image(force=True))
+        except sandbox.SandboxUnavailable as e:
+            sys.exit(f"沙箱镜像构建失败: {e}")
+        return
+    if "--sandbox" in argv and not os.environ.get("PI_IN_SANDBOX"):
+        # 容器沙箱：把任务交给容器里的引擎执行（stdio 透传，交互/审批照常）
+        argv.remove("--sandbox")
+        import sandbox
+        ok, reason = sandbox.available()
+        if not ok:
+            sys.exit(f"沙箱不可用: {reason}")
+        if not sandbox.image_exists():
+            print(f"镜像不存在，正在构建 {sandbox.IMAGE_TAG}（首次约 1-2 分钟）…")
+            try:
+                print(sandbox.build_image())
+            except sandbox.SandboxUnavailable as e:
+                sys.exit(f"沙箱镜像构建失败: {e}")
+        # 传递模型配置（环境变量优先于容器内不存在的 .env）
+        env_vars = {k: os.environ.get(k) for k in
+                    ("API_KEY", "BASE_URL", "MODEL", "PLANNER_MODEL",
+                     "CONTEXT_TOKENS", "ALLOW_NETWORK", "NET_ALLOW", "STREAM")}
+        env_vars = {k: v for k, v in env_vars.items() if v}
+        env_file = sandbox._env_file(env_vars)
+        cmd = sandbox.build_run_command(Path.cwd(), "agent", env_file)
+        print("[沙箱] 在容器内运行引擎（项目目录已挂载到 /workspace）…")
+        proc = subprocess.Popen(cmd)
+        sandbox.cleanup_when_done(proc, env_file)
+        sys.exit(proc.wait())
     if "--review" in argv:                # 审查当前项目最近的改动（写/审分离）
         argv.remove("--review")
         import review

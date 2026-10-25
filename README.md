@@ -126,6 +126,41 @@ pyinstaller --onefile --windowed --name pi app.py     # 产物 dist/pi.exe
 `rm -rf`、`git reset --hard` 等危险命令会先请求人工确认（子代理则是直接拦截）；
 所有工具输出截断（默认 8000 字符），避免撑爆上下文。
 
+## 容器沙箱（Docker，从根上隔离宿主机）
+
+把**引擎本身**放进一次性容器运行。防护从"给 AI 立规矩"升级为"物理隔离"：
+
+| 能挡住 | 实测证据 |
+|---|---|
+| 宿主文件系统 | 容器内 `ls /` 只有容器自身 + `/workspace`；`/mnt/d`、`/d` 均 "No such file or directory" |
+| 宿主 Docker / 数据库 | 容器内**没有 docker 命令**、未挂 docker.sock → 无法 `docker rm` 你的库 |
+| 写系统目录 | 根文件系统只读：`touch /etc/evil` → "Read-only file system" |
+| 资源失控 | `--memory 2g --cpus 2 --pids-limit 512`，一次性 `--rm` |
+| 项目目录 | 仅挂载所选项目为 `/workspace`（可写，`--undo` 快照机制照常工作） |
+
+**挡不住的（如实说明）**：引擎必须联网调用 LLM API，因此容器保留网络——
+模型通过 `run_command` 发起的网络请求仍由工具级 `ALLOW_NETWORK/NET_ALLOW` 管控；
+容器不是绝对安全（内核/运行时漏洞仍可能逃逸），高危操作的人工审批（R31）继续保留。
+
+### 使用
+
+```bash
+# 1. 需要 Docker Desktop 已启动；CLI 不在 PATH 时可指定
+set DOCKER_BIN=D:\Docker\Desktopesourcesin\docker.exe
+
+# 2. 首次构建引擎镜像（约 1-2 分钟）
+python agent.py --build-image
+#    若无法访问 Docker Hub：先把基础镜像拉到本地（可用国内加速器）
+#    docker pull docker.1panel.live/library/python:3.12-slim
+#    docker tag  docker.1panel.live/library/python:3.12-slim python:3.12-slim
+
+# 3. 在容器内运行（交互/审批/流式输出均正常）
+python agent.py --sandbox "检查这个项目的安全问题"
+```
+
+桌面版：⚙ 设置 → **沙箱模式**开关（自动检测 Docker 与镜像状态，新会话生效）。
+冻结的 `pi.exe` 内不含源码，需在源码目录构建过镜像后才能开启。
+
 ## 安全基线（纵深防御）
 
 按「沙箱画死边界、审批卡住关键点、默认关闭网络、凭据独立存储」原则：

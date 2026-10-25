@@ -51,12 +51,13 @@ class AgentProcess:
     """以子进程方式驱动 CLI 引擎；流式收集输出行，识别审批提示。"""
 
     def __init__(self, mode: str, cwd: Path, approval: str = "ask",
-                 readonly: bool = False, env_extra=None):
+                 readonly: bool = False, env_extra=None, sandbox: bool = False):
         self.mode = mode                          # "agent" | "team"
         self.cwd = Path(cwd)
         self.approval = approval                  # ask | yolo（会话级"完全权限"）
         self.readonly = readonly                  # 仅可查看
         self.env_extra = env_extra or {}          # GUI 设置的模型提供商（环境变量注入）
+        self.sandbox = sandbox                    # Docker 容器沙箱（隔离宿主机）
         self.title = "新会话"
         self.proc = None
         self.lines = deque(maxlen=4000)
@@ -83,10 +84,28 @@ class AgentProcess:
             return False
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
                **self.env_extra}
+        argv, run_cwd, env_file = self._argv(), self.cwd, None
+        if self.sandbox:
+            import sandbox as SB
+            ok, reason = SB.available()
+            if not ok:
+                raise RuntimeError(f"沙箱不可用: {reason}")
+            if not SB.image_exists():
+                raise RuntimeError(f"沙箱镜像不存在，请先运行: python agent.py --build-image")
+            vars_ = {k: env.get(k) for k in
+                     ("API_KEY", "BASE_URL", "MODEL", "PLANNER_MODEL",
+                      "CONTEXT_TOKENS", "ALLOW_NETWORK", "NET_ALLOW")}
+            vars_ = {k: v for k, v in vars_.items() if v}
+            env_file = SB._env_file(vars_)
+            argv = SB.build_run_command(self.cwd, "agent", env_file)
+            run_cwd = None                        # docker CLI 用进程默认目录
+            self.lines.append("[沙箱] 引擎运行在 Docker 容器内（仅挂载当前项目目录）")
         self.proc = subprocess.Popen(
-            self._argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-            errors="replace", cwd=self.cwd, env=env)
+            errors="replace", cwd=run_cwd, env=env)
+        if env_file is not None:
+            SB.cleanup_when_done(self.proc, env_file)   # 进程退出后再清理（避免读取竞态）
         threading.Thread(target=self._pump, daemon=True).start()
         return True
 
@@ -184,6 +203,29 @@ class Api:
             except Exception:
                 pass
         return {"providers": [], "active": -1}
+
+    def get_sandbox(self):
+        return bool(self._load_settings().get("sandbox", False))
+
+    def set_sandbox(self, on):
+        data = self._load_settings()
+        data["sandbox"] = bool(on)
+        self._save_settings(data)
+        return {"ok": True, "sandbox": bool(on)}
+
+    def sandbox_status(self):
+        """沙箱可用性自检（Docker 是否就绪、镜像是否已构建）。"""
+        try:
+            import sandbox as SB
+            ok, reason = SB.available()
+            if not ok:
+                return {"ok": False, "msg": reason, "enabled": self.get_sandbox()}
+            has_img = SB.image_exists()
+            return {"ok": True, "msg": reason, "image": has_img,
+                    "enabled": self.get_sandbox(),
+                    "hint": "" if has_img else "镜像未构建：需在源码目录运行 python agent.py --build-image"}
+        except Exception as e:
+            return {"ok": False, "msg": f"{type(e).__name__}: {e}", "enabled": self.get_sandbox()}
 
     def _save_settings(self, data):
         self._settings_file().write_text(
@@ -403,7 +445,8 @@ class Api:
             ro = bool(readonly or meta.get("readonly"))
             ap = AgentProcess("agent" if ro else m, self.workdir,
                               approval=approval or meta["approval"],
-                              readonly=ro, env_extra=self._active_env())
+                              readonly=ro, env_extra=self._active_env(),
+                              sandbox=self.get_sandbox())
             self.sessions[key] = ap
         ap = self.sessions[key]
         ap.cwd = self.workdir
@@ -881,6 +924,12 @@ HTML = """<!DOCTYPE html>
     </div>
     <div class="hint">填入各提供商的 BASE_URL / API_KEY / 模型即可使用；点亮「使用中」的提供商对<b>新启动的会话</b>生效（运行中的会话不受影响）。配置保存在本程序同目录的 settings.json。</div>
     <div id="provs"></div>
+    <div class="prov" style="margin-top:6px;">
+      <span class="nm" style="flex:1;">沙箱模式（Docker 容器内运行引擎）
+        <small id="sbHint">隔离宿主机文件与 Docker：模型只能操作所选项目目录</small>
+      </span>
+      <button id="sbBtn" onclick="toggleSandbox()">检查中…</button>
+    </div>
     <button style="width:100%; border-style:dashed;" onclick="showForm(-1)">＋ 添加模型提供商</button>
     <div id="form">
       <input type="hidden" id="f_index">
@@ -1099,6 +1148,7 @@ async function refreshActive(){
 async function openSettings(){
   document.getElementById('modal').style.display = 'flex';
   await renderProvs();
+  refreshSandbox();
 }
 function closeSettings(){
   document.getElementById('modal').style.display = 'none';
@@ -1221,6 +1271,37 @@ async function reviewChanges(){
   }
   if(r.text) add(r.text.split(String.fromCharCode(10)));
   if(r.file) add(['[审查报告] ' + r.file]);
+}
+let sandboxOn = false;
+async function refreshSandbox(){
+  const st = await pywebview.api.sandbox_status();
+  sandboxOn = !!st.enabled;
+  const btn = document.getElementById('sbBtn');
+  const hint = document.getElementById('sbHint');
+  if(!st.ok){
+    btn.textContent = '不可用';
+    btn.disabled = true;
+    hint.textContent = st.msg;
+  } else {
+    btn.disabled = false;
+    btn.textContent = sandboxOn ? '已开启 ✓' : '已关闭';
+    btn.style.color = sandboxOn ? 'var(--ok)' : '';
+    hint.textContent = sandboxOn
+      ? (st.hint || '引擎在容器内运行（仅挂载项目目录，无 Docker/数据库访问）')
+      : '隔离宿主机文件与 Docker：模型只能操作所选项目目录';
+  }
+}
+async function toggleSandbox(){
+  if(!sandboxOn){
+    const st = await pywebview.api.sandbox_status();
+    if(!st.ok || !st.image){
+      add(['[沙箱] ' + (st.msg || '') + (st.hint ? ' ' + st.hint : '')]);
+      return;
+    }
+  }
+  await pywebview.api.set_sandbox(!sandboxOn);
+  await refreshSandbox();
+  add(['[沙箱] ' + (sandboxOn ? '已开启：新会话的引擎将在容器内运行' : '已关闭：引擎直接在宿主机运行')]);
 }
 async function showChanges(){
   const list = await pywebview.api.run_changes();
