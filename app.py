@@ -392,9 +392,6 @@ class Api:
             self.workdir = BASE_DIR
         return {"ok": True}
 
-    def workdir_info(self):
-        return {"path": str(self.workdir)}
-
     def ensure(self, mode=None, approval=None, readonly=None):
         """确保当前活动会话有引擎进程（惰性创建：首次发任务才真正启动）。"""
         key = self.active
