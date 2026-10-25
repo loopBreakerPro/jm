@@ -166,10 +166,11 @@ def adaptive_headroom(growth):
                config.CONTEXT_TOKENS * config.COMPACT_HEADROOM_MAX_RATIO)
 
 
-def maybe_compact(messages, name="agent", measured_tokens=None, growth=None):
+def maybe_compact(messages, name="agent", measured_tokens=None, growth=None, force=False):
     """主入口：低于触发线原样返回；超过则折叠保留边界之前的工具组。
 
     触发条件（"接近满即压缩"，留白自适应）：
+    - force=True：跳过水位检查，立即压缩（API 报 prompt-too-long 后的自愈路径）；
     - measured_tokens（上轮 API 实测 prompt_tokens）优先：超过
       CONTEXT_TOKENS - adaptive_headroom(growth) 即触发；
     - 无实测（首轮/后端不返回 usage）退回字符近似 COMPACT_HIGH 预热。
@@ -182,15 +183,16 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None):
     - 折叠发生前，原始消息归档到审计目录。
     返回 (新列表, 统计 dict 或 None)。
     """
-    trigger = None
-    if measured_tokens is not None:
-        if measured_tokens <= config.CONTEXT_TOKENS - adaptive_headroom(growth):
+    trigger = "forced" if force else None
+    if not force:
+        if measured_tokens is not None:
+            if measured_tokens <= config.CONTEXT_TOKENS - adaptive_headroom(growth):
+                return messages, None
+            trigger = "tokens"
+        elif estimate_size(messages) <= config.COMPACT_HIGH:
             return messages, None
-        trigger = "tokens"
-    elif estimate_size(messages) <= config.COMPACT_HIGH:
-        return messages, None
-    else:
-        trigger = "chars"
+        else:
+            trigger = "chars"
     size = estimate_size(messages)
     keep_from = _find_keep_boundary(messages)
     head, kept = messages[:keep_from], messages[keep_from:]
@@ -212,12 +214,16 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None):
             i += 1
 
     # 折叠选择：缓存感知时新者优先（保留更长的缓存前缀，命中 DeepSeek 上下文缓存）；
-    # 否则最大优先（同样的压缩量动最少的组，信息损失最小）
-    key = (lambda g: g["start"]) if config.COMPACT_CACHE_AWARE else (lambda g: g["size"])
+    # 否则最大优先（同样的压缩量动最少的组，信息损失最小）。
+    # force（上下文超限自愈）时忽略 COMPACT_LOW——API 已判定超限，字符水位不适用，
+    # 折掉全部可折叠组。
+    key = (lambda g: g["start"]) if (config.COMPACT_CACHE_AWARE and not force) \
+        else (lambda g: g["size"])
     selected, projected = set(), size
-    must_fold = size > config.COMPACT_LOW
+    must_fold = force or size > config.COMPACT_LOW
+    low_target = 0 if force else config.COMPACT_LOW
     for g in sorted((g for g in groups if g["foldable"]), key=key, reverse=True):
-        if projected <= config.COMPACT_LOW and (selected or not must_fold):
+        if projected <= low_target and (selected or not must_fold):
             break
         selected.add(g["start"])
         projected -= max(0, g["size"] - 150 * len(g["tools"]))

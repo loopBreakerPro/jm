@@ -33,6 +33,32 @@ python D:\ideaproject\pi\agent.py -C .          # 单智能体；团队：team.p
 `.env`（或系统环境变量）读取，不会在目标项目里找 Key；运行产物
 （sessions/logs/snapshots/workspace）创建在目标项目内，建议加入其 .gitignore。
 
+## 钩子与权限规则（参考 Claude Code 的 hooks / permissions）
+
+两个可选配置文件（放 pi 安装目录，**不随项目走**——防"恶意仓库自带配置"的注入面）：
+
+`permissions.json`——按「工具名 空格 参数JSON」拼接串做正则匹配：
+```json
+{"deny": ["\brm\b"], "ask": ["run_command.*\bgit\b"]}
+```
+`deny` 一律拦截；`ask` 主智能体人工确认、子代理等同拒绝。坏正则跳过该条并告警
+（基线安全由代码层防线兜底）。
+
+`hooks.json`——外部命令钩子（任意语言编写）：
+```json
+{"before_tool_call": ["python my_guard.py"]}
+```
+钩子从 stdin 读 JSON（`{"hook","agent","tool","args"}`），**退出码 2 = 拦截**
+（stdout 为原因），0 = 放行；**其他退出码/超时(10s)/启动失败一律 fail-closed 拦截**
+——Claude Code 的 CHANGELOG 记录了多次"钩子失败反而放行"的缺陷，这里从第一天
+就是 fail-closed。文件不存在时零开销。
+
+**上下文超限自愈**：API 报 "prompt is too long" 类错误时自动强制压缩（忽略低水位、
+折掉全部可折叠组）并重试一次，不再直接终止任务；无可折叠内容才放弃。
+
+**保留期清理**：`RETENTION_DAYS`（默认 0 关闭，建议 30）——启动时删除
+sessions/logs/snapshots 中超龄文件（mtime 判定，活跃文件天然安全）。
+
 ## 桌面版（pi.exe，双击即用）
 
 ```bash

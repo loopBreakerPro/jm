@@ -12,6 +12,15 @@ VERSION = "0.1.0"
 # 设 0 可整体关闭（全部视为已信任，不推荐）
 TRUST_ENABLE = os.environ.get("TRUST_ENABLE", "1") != "0"
 
+# 用户钩子（hooks.json）与权限规则（permissions.json），均放 pi 安装目录；
+# 文件不存在时零开销。设 0 关闭对应层（内建防护不受影响）
+HOOKS_ENABLE = os.environ.get("HOOKS_ENABLE", "1") != "0"
+PERMISSIONS_ENABLE = os.environ.get("PERMISSIONS_ENABLE", "1") != "0"
+
+# 保留期清理：sessions/logs/snapshots 中超过 N 天未修改的文件在启动时删除。
+# 默认 0 = 关闭（防止升级后误删历史）；建议 30
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "0"))
+
 
 def force_utf8_stdio():
     """入口统一强制标准流 UTF-8。必须三个流都设：

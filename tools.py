@@ -122,6 +122,8 @@ REFUSAL_MARKERS = (
     "受保护路径",                   # .git/sessions/logs/自身源码：不可变事实，禁止改写
     "凭据文件",                     # .env：读写都拦，防 API Key 进上下文
     "重定向目标越界",               # shell 重定向写出根目录：路径沙箱拒绝
+    "被权限规则拦截",               # permissions.json deny/ask
+    "已被钩子拦截",                 # 用户钩子 fail-closed 拦截
     "路径越界",
 )
 

@@ -13,6 +13,28 @@ import config
 from redact import redact, strip_surrogates
 
 
+def cleanup_old_files(root, days: int = None):
+    """保留期清理：删除 sessions/logs/snapshots 下超过 days 天未修改的文件。
+    mtime 判定保证活跃文件（正在追加的会话/日志）天然安全；默认关闭
+    （config.RETENTION_DAYS=0）。"""
+    days = config.RETENTION_DAYS if days is None else days
+    if days <= 0:
+        return []
+    cutoff = time.time() - days * 86400
+    removed = []
+    for d in (Path(root) / "sessions", Path(root) / "logs", Path(root) / "snapshots"):
+        if not d.exists():
+            continue
+        for f in d.rglob("*"):
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    removed.append(str(f))
+            except OSError:
+                pass                                 # 单文件失败不影响整体
+    return removed
+
+
 def log_event(agent: str, kind: str, **fields) -> None:
     if not config.STEP_LOG:
         return

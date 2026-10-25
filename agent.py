@@ -26,12 +26,13 @@ import openai
 from openai import OpenAI
 
 import config
+import hooks
 import journal
 import mcp
 import session
 import snapshot
 import trust as project_trust
-from compact import maybe_compact
+from compact import estimate_size, maybe_compact
 from redact import redact, strip_surrogates
 from tools import Toolset
 
@@ -89,6 +90,13 @@ SYSTEM_PROMPT = """你是一个在项目目录中工作的编程智能体，工�
 _RETRYABLE = (openai.APIConnectionError, openai.RateLimitError,
               openai.APITimeoutError, openai.InternalServerError, TimeoutError)
 
+# "上下文超限"类错误（各家措辞不同）：触发强制压缩自愈（对齐 Claude Code
+# 对 "Prompt is too long" 的恢复机制，见其 CHANGELOG）
+_PTL_RE = re.compile(
+    r"prompt is too long|maximum context length|context[_ ]?length|"
+    r"too many tokens|input.{0,20}exceed|上下文.{0,6}超限|输入.{0,10}超长",
+    re.IGNORECASE)
+
 
 def _stop_reason(wall_s: float, file_changes: int, tokens: int, stale_rounds: int):
     """收敛防护：任一预算超限或打转则返回中止原因，否则返回 None。"""
@@ -140,6 +148,16 @@ class CodingAgent:
         self.session_file = None
         self._run_id = None         # 每次 run() 生成，贯穿该任务全部日志事件（Trace ID）
         self.last_turns = 0         # 上次任务实际轮数（评测轨迹数据）
+        self._ptl_retried = False   # "上下文超限"自愈每任务只重试一次
+        if config.RETENTION_DAYS > 0:
+            try:
+                import journal as _j
+                removed = _j.cleanup_old_files(self.toolset.root)
+                if removed:
+                    print(f"  [{name}] 保留期清理：删除 {len(removed)} 个超龄文件"
+                          f"（sessions/logs/snapshots，>{config.RETENTION_DAYS} 天）")
+            except Exception:
+                pass
         if config.SESSION_AUTOSAVE:
             self.session_file = session.new_session_path(name)
             session.write_meta(self.session_file, name, model=self.model)
@@ -267,6 +285,47 @@ class CodingAgent:
             try:
                 resp = self._chat()
             except Exception as e:
+                # "上下文超限"自愈（对齐 Claude Code：报错后强制压缩再试一次，
+                # 而不是直接终止任务）。只重试一次；压缩没删任何东西则放弃。
+                if _PTL_RE.search(str(e)) and not getattr(self, "_ptl_retried", False):
+                    self._ptl_retried = True
+                    self.messages, st = maybe_compact(
+                        self.messages, name=self.name, force=True)
+                    if st and st["folded_groups"]:
+                        print(f"  [{self.name}] 上下文超限自愈：强制压缩 "
+                              f"{st['folded_groups']} 个工具组，重试本次调用")
+                        try:
+                            resp = self._chat()
+                        except Exception as e2:
+                            e = e2          # 自愈后仍失败 → 走正常终止
+                        else:
+                            usage = getattr(resp, "usage", None)
+                            if usage:
+                                prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+                                last_prompt_tokens = prompt_tokens or None
+                                tokens_in += prompt_tokens
+                                tokens_out += getattr(usage, "completion_tokens", 0) or 0
+                            msg = resp.choices[0].message
+                            self.messages.append(self._assistant_to_dict(msg))
+                            self._persist(self.messages[-1])
+                            if not msg.tool_calls:
+                                self.last_turns = turn + 1
+                                self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
+                                print(f"\n[{self.name}] {msg.content}")
+                                return msg.content
+                            for call in msg.tool_calls:
+                                output = self._execute(call)
+                                self.messages.append(
+                                    {"role": "tool", "tool_call_id": call.id,
+                                     "content": output})
+                                self._persist(self.messages[-1])
+                            if (self.toolset.file_changes, self.toolset.successful_cmds,
+                                    self.toolset.write_attempts,
+                                    self.toolset.cmd_attempts) == progress_snap:
+                                stale_rounds += 1
+                            else:
+                                stale_rounds = 0
+                            continue
                 self.last_turns = turn + 1
                 self._log_end("api_error", turn + 1, t0, tokens_in, tokens_out)
                 self._dump_api_error(e)                 # 现场转储：定位坏字符来源
@@ -364,6 +423,31 @@ class CodingAgent:
             _, props, func = self.registry[name]
             args = json.loads(call.function.arguments or "{}")
             args = {k: v for k, v in args.items() if k in props}  # 忽略模型多余的参数
+            args_str = json.dumps(args, ensure_ascii=False)[:300]
+            # ① 权限规则（deny 拦截 / ask 确认；子代理的 ask 等同拒绝）
+            if config.PERMISSIONS_ENABLE:
+                verdict = hooks.check_permissions(name, args_str)
+                if verdict:
+                    kind, detail = verdict
+                    if kind == "deny":
+                        journal.log_event(self.name, "tool", tool=name,
+                                          ok=False, error=f"deny: {detail}")
+                        return f"被权限规则拦截: {detail}"
+                    if kind == "ask":
+                        if self.toolset.role == "worker":
+                            return (f"被权限规则拦截（ask 规则对子代理等同拒绝）: {detail}")
+                        if input(f"⚠ 权限规则要求确认 [y/N] {name}（{detail}）\n> "
+                                 ).strip().lower() not in ("y", "yes"):
+                            journal.log_event(self.name, "tool", tool=name,
+                                              ok=False, error="ask declined")
+                            return "用户拒绝了该命令，未执行"
+            # ② 用户钩子（fail-closed，见 hooks.py）
+            if config.HOOKS_ENABLE:
+                blocked = hooks.run_before_tool_call(self.name, name, args_str)
+                if blocked:
+                    journal.log_event(self.name, "tool", tool=name,
+                                      ok=False, error=blocked[:120])
+                    return blocked
             print(f"  [{self.name}] {name}({redact(str(args))[:120]})")
             result = str(func(**args))
             journal.log_event(self.name, "tool", tool=name,
