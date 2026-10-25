@@ -50,11 +50,13 @@ def _rel_time(ts: float) -> str:
 class AgentProcess:
     """以子进程方式驱动 CLI 引擎；流式收集输出行，识别审批提示。"""
 
-    def __init__(self, mode: str, cwd: Path, approval: str = "ask", readonly: bool = False):
+    def __init__(self, mode: str, cwd: Path, approval: str = "ask",
+                 readonly: bool = False, env_extra=None):
         self.mode = mode                          # "agent" | "team"
         self.cwd = Path(cwd)
         self.approval = approval                  # ask | yolo（会话级"完全权限"）
         self.readonly = readonly                  # 仅可查看
+        self.env_extra = env_extra or {}          # GUI 设置的模型提供商（环境变量注入）
         self.title = "新会话"
         self.proc = None
         self.lines = deque(maxlen=4000)
@@ -79,7 +81,8 @@ class AgentProcess:
     def start(self):
         if self.proc and self.proc.poll() is None:
             return False
-        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+               **self.env_extra}
         self.proc = subprocess.Popen(
             self._argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -148,6 +151,111 @@ class Api:
         self.active = None               # 当前显示/交互的会话 key
         self._ctr = 0
         self.workdir = BASE_DIR
+        self._migrate_settings()         # 首次：把 .env 迁移为默认提供商
+
+    # ---- 模型提供商设置（settings.json，随安装目录）----
+    def _settings_file(self):
+        return BASE_DIR / "settings.json"
+
+    def _migrate_settings(self):
+        """首次打开设置：把当前 .env 的有效配置迁移为第一个提供商。"""
+        f = self._settings_file()
+        if f.exists() or not config.API_KEY:
+            return
+        try:
+            self._save_settings({"providers": [{
+                "name": "默认（迁移自 .env）", "base_url": config.BASE_URL,
+                "api_key": config.API_KEY, "model": config.MODEL,
+                "planner_model": config.PLANNER_MODEL}], "active": 0})
+        except Exception:
+            pass
+
+    def _load_settings(self):
+        f = self._settings_file()
+        if f.exists():
+            try:
+                return json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {"providers": [], "active": -1}
+
+    def _save_settings(self, data):
+        self._settings_file().write_text(
+            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def list_providers(self):
+        """提供商列表；API_KEY 打码显示（后 4 位）。"""
+        data = self._load_settings()
+        out = []
+        for i, p in enumerate(data.get("providers", [])):
+            key = p.get("api_key", "")
+            out.append({"index": i, "name": p.get("name", ""),
+                        "base_url": p.get("base_url", ""),
+                        "model": p.get("model", ""),
+                        "planner_model": p.get("planner_model", ""),
+                        "key_hint": ("…" + key[-4:]) if len(key) > 4 else ("已设置" if key else ""),
+                        "active": i == data.get("active", -1)})
+        return out
+
+    def save_provider(self, index, provider):
+        """新增（index=null）或编辑提供商。必填：base_url/api_key/model。"""
+        data = self._load_settings()
+        providers = data.setdefault("providers", [])
+        clean = {"name": str(provider.get("name") or "未命名").strip()[:30],
+                 "base_url": str(provider.get("base_url") or "").strip(),
+                 "api_key": str(provider.get("api_key") or "").strip(),
+                 "model": str(provider.get("model") or "").strip(),
+                 "planner_model": str(provider.get("planner_model") or "").strip()}
+        if not clean["base_url"] or not clean["api_key"] or not clean["model"]:
+            return {"ok": False, "msg": "BASE_URL、API_KEY、模型 均为必填"}
+        if index is None or index >= len(providers):
+            providers.append(clean)
+            if data.get("active", -1) < 0:
+                data["active"] = len(providers) - 1
+        else:
+            providers[index] = clean
+        self._save_settings(data)
+        return {"ok": True}
+
+    def delete_provider(self, index):
+        data = self._load_settings()
+        providers = data.get("providers", [])
+        if 0 <= index < len(providers):
+            providers.pop(index)
+            if data.get("active", -1) >= len(providers):
+                data["active"] = len(providers) - 1
+            self._save_settings(data)
+        return {"ok": True}
+
+    def get_provider_key(self, index):
+        """编辑时回填完整 Key（本地文件本就明文存储，避免假掩码改坏密钥）。"""
+        data = self._load_settings()
+        providers = data.get("providers", [])
+        if 0 <= index < len(providers):
+            return providers[index].get("api_key", "")
+        return ""
+
+    def set_active_provider(self, index):
+        data = self._load_settings()
+        if 0 <= index < len(data.get("providers", [])):
+            data["active"] = index
+            self._save_settings(data)
+            return {"ok": True}
+        return {"ok": False, "msg": "索引无效"}
+
+    def _active_env(self):
+        """当前激活提供商 → 子引擎环境变量（config 的 .env 用 setdefault 加载，
+        环境变量优先级更高，引擎无需任何改动）。无设置时返回空 dict。"""
+        data = self._load_settings()
+        providers = data.get("providers", [])
+        idx = data.get("active", -1)
+        if not providers or not (0 <= idx < len(providers)):
+            return {}
+        p = providers[idx]
+        env = {"API_KEY": p["api_key"], "BASE_URL": p["base_url"], "MODEL": p["model"]}
+        if p.get("planner_model"):
+            env["PLANNER_MODEL"] = p["planner_model"]
+        return env
 
     # ---- 引擎控制 ----
     def env_check(self):
@@ -249,10 +357,10 @@ class Api:
         meta = self.meta[key]
         if self.sessions[key] is None:
             m = mode or meta["mode"]
-            ap_mode = "readonly" if (readonly or meta.get("readonly")) else m
-            ap = AgentProcess("agent" if ap_mode == "readonly" else m, self.workdir,
+            ro = bool(readonly or meta.get("readonly"))
+            ap = AgentProcess("agent" if ro else m, self.workdir,
                               approval=approval or meta["approval"],
-                              readonly=bool(readonly or meta.get("readonly")))
+                              readonly=ro, env_extra=self._active_env())
             self.sessions[key] = ap
         ap = self.sessions[key]
         ap.cwd = self.workdir
@@ -365,7 +473,7 @@ class Api:
         if not Path(file).exists():
             return {"ok": False, "msg": "会话文件不存在"}
         key = self.create_session("agent", "ask")
-        ap = AgentProcess("agent", self.workdir)
+        ap = AgentProcess("agent", self.workdir, env_extra=self._active_env())
         ap._resume_file = file
         ap.title = "（载入）" + Path(file).stem[-14:]
         self.sessions[key] = ap
@@ -492,6 +600,30 @@ HTML = """<!DOCTYPE html>
   #approve span { color:var(--warn); font-size:13px; flex:1; }
   #approve button.y { border-color:var(--ok); color:var(--ok); }
   #approve button.n { border-color:#cf222e; color:#cf222e; }
+  #modal { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
+           z-index:50; align-items:center; justify-content:center; }
+  #modal .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+                 width:560px; max-height:80vh; overflow-y:auto; padding:16px 18px; }
+  #modal h3 { font-size:15px; margin-bottom:10px; }
+  #modal .hint { color:var(--dim); font-size:12px; margin-bottom:10px; line-height:1.6; }
+  .prov { display:flex; align-items:center; gap:8px; padding:9px 12px;
+          border:1px solid var(--line); border-radius:8px; margin-bottom:8px; }
+  .prov.act { border-color:var(--acc); }
+  .prov .nm { flex:1; font-size:13.5px; }
+  .prov .nm small { display:block; color:var(--dim); font-size:11px; margin-top:2px; }
+  .prov .badge { color:var(--acc); font-size:11px; border:1px solid var(--acc);
+                 border-radius:4px; padding:1px 6px; flex:none; }
+  .prov button { padding:3px 9px; font-size:12px; }
+  .prov .use { border-color:var(--acc); color:var(--acc); }
+  .prov .del { border-color:#cf222e; color:#cf222e; }
+  #form { display:none; border-top:1px solid var(--line); margin-top:10px;
+          padding-top:10px; }
+  #form label { display:block; font-size:12px; color:var(--dim); margin:8px 0 3px; }
+  #form input { width:100%; box-sizing:border-box; border:1px solid var(--line);
+                border-radius:6px; padding:7px 10px; font-size:13px; background:#fff; }
+  #form input:focus { outline:none; border-color:var(--acc); }
+  #form .row { display:flex; gap:8px; margin-top:12px; justify-content:flex-end; }
+  #form .err { color:#cf222e; font-size:12px; margin-top:6px; display:none; }
 </style></head><body>
 <header>
   <b>pi · 编码智能体</b><span class="v" id="ver"></span>
@@ -509,6 +641,9 @@ HTML = """<!DOCTYPE html>
     <div id="proj">
       <div id="empty">点击「＋ 打开项目」添加你的项目文件夹；<br><br>
         每个项目有自己的会话历史，点击会话即可带着上下文继续。</div>
+    </div>
+    <div style="padding:8px 10px; border-top:1px solid var(--line);">
+      <button style="width:100%;" onclick="openSettings()">⚙ 设置（模型提供商）</button>
     </div>
   </div>
   <div id="chat">
@@ -662,6 +797,77 @@ async function refreshActive(){
     box.appendChild(d);
   }
 }
+async function openSettings(){
+  document.getElementById('modal').style.display = 'flex';
+  await renderProvs();
+}
+function hideForm(){
+  document.getElementById('form').style.display = 'none';
+  document.getElementById('f_err').style.display = 'none';
+}
+async function renderProvs(){
+  const list = await pywebview.api.list_providers();
+  const box = document.getElementById('provs'); box.innerHTML = '';
+  document.getElementById('folder').title = document.getElementById('folder').textContent;
+  if(!list.length){
+    box.innerHTML = '<div class="hint">还没有提供商——点下方添加，或把 .env 放到本程序同目录。</div>';
+  }
+  for(const p of list){
+    const d = document.createElement('div');
+    d.className = 'prov' + (p.active ? ' act' : '');
+    d.innerHTML = '<span class="nm"></span>'
+      + (p.active ? '<span class="badge">使用中</span>' : '<button class="use" onclick="useProv(' + p.index + ')">使用</button>')
+      + '<button onclick="editProv(' + p.index + ')">编辑</button>'
+      + '<button class="del" onclick="delProv(' + p.index + ')">删除</button>';
+    d.querySelector('.nm').innerHTML = p.name
+      + '<small>' + p.model + ' · ' + p.base_url + ' · ' + p.key_hint + '</small>';
+    box.appendChild(d);
+  }
+}
+function showForm(index, p){
+  document.getElementById('form').style.display = 'block';
+  document.getElementById('f_index').value = index;
+  document.getElementById('f_name').value = p ? p.name : '';
+  document.getElementById('f_url').value = p ? p.base_url : '';
+  document.getElementById('f_key').value = p ? p.api_key : '';
+  document.getElementById('f_model').value = p ? p.model : '';
+  document.getElementById('f_planner').value = p ? (p.planner_model || '') : '';
+  document.getElementById('f_err').style.display = 'none';
+}
+async function editProv(index){
+  const list = await pywebview.api.list_providers();
+  const p = list.find(x => x.index === index);
+  if(!p) return;
+  const full = await pywebview.api.get_provider_key(index);   // 取完整 Key 回填
+  showForm(index, {...p, api_key: full});
+}
+async function delProv(index){
+  if(!confirm('删除该提供商？')) return;
+  await pywebview.api.delete_provider(index);
+  renderProvs();
+}
+async function useProv(index){
+  await pywebview.api.set_active_provider(index);
+  add(['[模型切换] 对新启动的会话生效。']);
+  renderProvs();
+}
+async function saveProv(){
+  const payload = {
+    name: document.getElementById('f_name').value,
+    base_url: document.getElementById('f_url').value,
+    api_key: document.getElementById('f_key').value,
+    model: document.getElementById('f_model').value,
+    planner_model: document.getElementById('f_planner').value,
+  };
+  const idx = document.getElementById('f_index').value;
+  const r = await pywebview.api.save_provider(idx === '' ? null : parseInt(idx), payload);
+  if(!r.ok){
+    const e = document.getElementById('f_err');
+    e.textContent = r.msg; e.style.display = 'block';
+    return;
+  }
+  hideForm(); renderProvs();
+}
 async function checkUpdate(){
   const r = await pywebview.api.check_update();
   add(['[更新] ' + r.msg]);
@@ -741,7 +947,35 @@ window.addEventListener('pywebviewready', async function(){
   refreshProjects();
   refreshActive();
 });
-</script></body></html>"""
+
+</script>
+<div id="modal">
+  <div class="card">
+    <h3>设置 · 模型提供商</h3>
+    <div class="hint">填入各提供商的 BASE_URL / API_KEY / 模型即可使用；点亮「使用中」的提供商对<b>新启动的会话</b>生效（运行中的会话不受影响）。配置保存在本程序同目录的 settings.json。</div>
+    <div id="provs"></div>
+    <button style="width:100%; border-style:dashed;" onclick="showForm(-1)">＋ 添加模型提供商</button>
+    <div id="form">
+      <input type="hidden" id="f_index">
+      <label>名称（自定义，如 DeepSeek / GLM / 千问）</label>
+      <input id="f_name" placeholder="DeepSeek">
+      <label>BASE_URL</label>
+      <input id="f_url" placeholder="https://api.deepseek.com">
+      <label>API_KEY</label>
+      <input id="f_key" type="password" placeholder="sk-...">
+      <label>模型</label>
+      <input id="f_model" placeholder="deepseek-chat">
+      <label>规划模型（可选，总代理/规划用，如 deepseek-reasoner）</label>
+      <input id="f_planner" placeholder="留空则与模型一致">
+      <div class="err" id="f_err"></div>
+      <div class="row">
+        <button onclick="hideForm()">取消</button>
+        <button style="border-color:var(--acc); color:var(--acc);" onclick="saveProv()">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>"""
 
 
 def run_window():

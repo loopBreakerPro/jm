@@ -28,3 +28,4 @@ dist-new/
 *.toc
 trusted-projects.json
 workspaces.json
+settings.json
