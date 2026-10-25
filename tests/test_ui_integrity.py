@@ -70,3 +70,17 @@ def test_modal_and_containers_exist():
     for el in ('id="modal"', 'id="chgs"', 'id="log"', 'id="proj"',
                'id="active"', 'id="amode"', 'id="imgfile"'):
         assert el in A.HTML, f"缺少元素 {el}"
+
+
+def test_every_bridge_call_has_python_method():
+    """JS 调用的每个 pywebview.api.X 都必须在 Api 上有对应方法。
+
+    修复前事故：审批按钮调用 pywebview.api.answer，但 Python 侧从未实现——
+    危险命令的审批卡点实际完全失效（引擎一直等 y/n，用户点按钮无反应）。
+    """
+    import re
+    from app import Api
+    calls = set(re.findall(r"pywebview\.api\.([a-z_][a-z0-9_]*)", A.HTML))
+    assert calls, "未解析到任何桥接调用（HTML 结构可能变了）"
+    missing = sorted(c for c in calls if not hasattr(Api, c))
+    assert not missing, f"界面调用了不存在的桥方法: {missing}"

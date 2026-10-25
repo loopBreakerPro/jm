@@ -466,6 +466,15 @@ class Api:
         ok = ap.send(text, images=imgs)
         return {"ok": ok, "msg": "" if ok else "引擎未运行"}
 
+    def answer(self, c):
+        """审批应答（y/n）：走原始单行通道，不能加任务协议哨兵，
+        否则引擎会把 "y" 当成新任务文本而不是审批答案。"""
+        ap = self.sessions.get(self.active) if self.active else None
+        if ap is None:
+            return {"ok": False, "msg": "引擎未启动"}
+        ok = ap.send(str(c), raw=True)
+        return {"ok": ok, "msg": "" if ok else "引擎未运行"}
+
     def poll(self):
         ap = self.sessions.get(self.active) if self.active else None
         if ap is None:
