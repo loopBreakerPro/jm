@@ -121,6 +121,11 @@ class Api:
         self.workdir = BASE_DIR
 
     # ---- 引擎控制 ----
+    def env_check(self):
+        """GUI 启动自检：缺 Key 时给出可读指引，而不是让引擎静默退出。"""
+        return {"has_key": bool(config.API_KEY),
+                "base_dir": str(BASE_DIR)}
+
     def pick_folder(self):
         import webview
         paths = webview.create_file_dialog(webview.FOLDER_DIALOG)
@@ -279,8 +284,11 @@ window.addEventListener('pywebviewready', async ()=>{
   document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
   const w = await pywebview.api.workdir_info();
   document.getElementById('folder').textContent = w.path;
+  const e = await pywebview.api.env_check();
+  if(!e.has_key) add(['[配置缺失] 未找到 API_KEY：请把 .env 放到本程序同目录（'
+    + e.base_dir + '），可从 .env.example 复制后填入密钥，然后重启本程序。']);
+  else add(['就绪。先"选择文件夹"定位到你的项目，然后输入任务。']);
   setInterval(tick, 400);
-  add(['就绪。先"选择文件夹"定位到你的项目，然后输入任务。']);
 });
 </script></body></html>"""
 
@@ -303,6 +311,13 @@ def run_window():
 
 
 def main():
+    # PyInstaller windowed bootloader 会剥离 PYTHON* 环境变量，内嵌解释器的
+    # stdout 会退回 GBK locale——在任何输出发生前强制 UTF-8（乱码根因，已取证）
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     argv = sys.argv[1:]
     if "--pi-cli" in argv:                        # 打包版子进程入口
         argv = [a for a in argv if a != "--pi-cli"]
