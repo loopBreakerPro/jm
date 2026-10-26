@@ -1007,9 +1007,11 @@ class Api:
         """私有仓库需要凭据：从本机 git 凭据管理器取（禁用交互，防弹窗）。"""
         try:
             env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
-            out = subprocess.run(["git", "credential", "fill"],
-                                 input="protocol=https\nhost=github.com\n",
-                                 capture_output=True, text=True, timeout=10, env=env)
+            kwargs = {"input": "protocol=https\nhost=github.com\n",
+                       "capture_output": True, "text": True, "timeout": 10, "env": env}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            out = subprocess.run(["git", "credential", "fill"], **kwargs)
             for line in out.stdout.splitlines():
                 if line.startswith("password="):
                     return line.split("=", 1)[1]
