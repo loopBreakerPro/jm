@@ -20,6 +20,23 @@ def _dir(root) -> Path:
     return d
 
 
+def _evict(root, files):
+    """淘汰旧快照记录；目录类快照连同 _dirs/<id>/ 整树备份一起删——否则每次
+    shell 删目录都留下孤儿副本（node_modules 这类可达几百 MB，只增不减）。"""
+    for f in files:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            if rec.get("kind") == "dir" and rec.get("store"):
+                store = _dir(root) / rec["store"]
+                shutil.rmtree(store.parent, ignore_errors=True)  # 父级 = _dirs/<id>
+        except (OSError, ValueError):
+            pass
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
 def save(root, rel_path: str, old_bytes):
     """写文件前调用。old_bytes 为 None 表示新建文件。返回快照文件名。"""
     if not config.SNAPSHOT_ENABLE:
@@ -30,8 +47,7 @@ def save(root, rel_path: str, old_bytes):
     name = f"{time.time_ns():019d}-{uuid.uuid4().hex[:4]}.json"
     d = _dir(root)
     (d / name).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-    for f in sorted(d.glob("*.json"))[:-100]:      # 只保留最近 100 份
-        f.unlink()
+    _evict(root, sorted(d.glob("*.json"))[:-100])   # 只保留最近 100 份
     return name
 
 
@@ -50,8 +66,7 @@ def save_dir(root, rel_path: str):
            "kind": "dir", "store": f"_dirs/{did}/{src.name}"}
     name = f"{time.time_ns():019d}-{uuid.uuid4().hex[:4]}.json"
     (_dir(root) / name).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-    for f in sorted(_dir(root).glob("*.json"))[:-100]:
-        f.unlink()
+    _evict(root, sorted(_dir(root).glob("*.json"))[:-100])
     return name
 
 
@@ -78,12 +93,19 @@ def list_snapshots(root, limit=40):
 def count(root) -> int:
     d = _dir(root)
     return len(list(d.glob("*.json")))
+
+
+def restore(root, n: int = 1):
     """撤销最近 n 次工具写/改（LIFO），返回描述列表。"""
     files = sorted(_dir(root).glob("*.json"))
     out = []
     for f in files[-n:][::-1]:
-        rec = json.loads(f.read_text(encoding="utf-8"))
-        p = Path(root) / rec["path"]
+        try:                                       # 单条损坏不中断整条撤销链
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            p = Path(root) / rec["path"]
+        except (OSError, ValueError, KeyError, TypeError):
+            out.append(f"跳过损坏的快照记录 {f.name}")
+            continue
         if rec.get("kind") == "dir":
             store = _dir(root) / rec["store"]
             if p.exists():
@@ -94,6 +116,7 @@ def count(root) -> int:
                 out.append(f"已还原目录 {rec['path']}（回到 {rec['time']} 之前）")
             else:
                 out.append(f"跳过 {rec['path']}（备份存储缺失）")
+            shutil.rmtree(store.parent, ignore_errors=True)   # 实体备份一并回收
             f.unlink()
             continue
         if rec["content"] is None:

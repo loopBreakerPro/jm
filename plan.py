@@ -10,6 +10,7 @@
   · approved 标记落盘：模式切换"原子化"，崩了重启也知道计划已获批准。
 """
 import json
+import os
 import time
 from pathlib import Path
 
@@ -50,7 +51,9 @@ def save(root, plan) -> Path:
     plan = dict(plan)
     plan["version"] = 1
     plan["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    p.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = p.with_suffix(".json.tmp")      # 原子替换：崩溃不会留下半个 plan.json
+    tmp.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
     return p
 
 

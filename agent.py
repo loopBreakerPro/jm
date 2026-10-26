@@ -37,7 +37,7 @@ import subprocess
 import trust as project_trust
 from compact import estimate_size, estimate_tokens, maybe_compact
 from redact import redact, strip_surrogates
-from tools import Toolset
+from tools import Toolset, _confirm
 
 TASK_SENTINEL = config.TASK_SENTINEL
 
@@ -115,9 +115,9 @@ SYSTEM_PROMPT = """你是 jm 编程智能体（运行在 jm 框架中，底层�
 - 记忆纪律：做出重要决策（尤其是放弃某个方案）时，把「方案 + 否决原因」写进
   `.jm/handoff-notes.md`；想不起早前结论或原始报错时，用 search_history 工具
   检索历史档案，不要凭猜测重来；
-- 后台服务纪律：命令启动的后台进程由引擎统一管理、退出时清理；用户明确要求
-  某个服务在本次会话结束后继续运行时，才用 manage_services 的 keep 放行
-  （会二次确认，保留后需用户自行停止）；
+- 后台服务纪律：命令启动的后台进程随命令/任务结束被清理（超时杀树 + Job 兜底）；
+  不要假设某个服务能在会话结束后继续运行——需要长期服务时在总结里说明，
+  由用户自行部署与停止；
 - 写代码前确认实际依赖与版本（读 requirements/pyproject/package.json/lock 文件），
   不凭记忆猜 API；不熟悉的框架先读它的源码或类型定义；
 - 区分环境错误（依赖缺失、端口占用、权限问题）和代码错误：环境错误说明情况并
@@ -180,6 +180,7 @@ class CodingAgent:
         self.name = name
         self.model = model or config.MODEL      # 模型分级：总代理可配 PLANNER_MODEL
         self._system_base = SYSTEM_PROMPT if system_prompt is None else system_prompt
+        self._plan_active = False   # 执行模式：已批准计划作为契约（提前置位供 _compose 用）
         # 项目信任门（仅默认提示词的主代理走此逻辑；子代理/自定义提示词不含项目指令）
         self.trust_status = "trusted"
         project_note = ""
@@ -188,15 +189,12 @@ class CodingAgent:
             if self.trust_status != "trusted":
                 project_note = ("\n\n⚠ 该项目未标记为受信任，AGENTS.md 等项目指令未加载。"
                                 "CLI 在交互终端重跑可确认信任；桌面版切换项目时会询问。")
-        inject = (_project_instructions(self.toolset.root)
-                  if self.trust_status == "trusted" else "")
-        handoff_note = (handoff.inject_text(self.toolset.root)
-                        if self.trust_status == "trusted" else "")
-        recent_note = (self._recent_sessions_note()
-                       if self.trust_status == "trusted" else "")
+        self._project_note = project_note
+        # 最近会话列表只在启动时算一次，刷新时复用（每次 run 重算会不断打破缓存）
+        self._recent_note = (self._recent_sessions_note()
+                             if self.trust_status == "trusted" else "")
         self.messages = [{"role": "system",
-                          "content": self._system_base + project_note
-                                     + inject + handoff_note + recent_note}]
+                          "content": self._compose_system_prompt()}]
         self._mcp_clients = self._load_mcp()
         self.session_file = None
         self._run_id = None         # 每次 run() 生成，贯穿该任务全部日志事件（Trace ID）
@@ -207,7 +205,7 @@ class CodingAgent:
         self._prompt_at = 0         # 本次 API 调用前的消息边界
         self._task_text = ""        # 当前任务原文（交接笔记的"目标"）
         self._handoff_extra = ""    # 模型补充的失败原因/下一步（可选文件回读）
-        self._plan_active = False   # 执行模式：已批准计划作为契约
+        self._stream_started = False  # 流式已向用户推送过增量（重试会造成重复输出）
         self._plan_nudges = 0       # "计划未完成"强推次数（有界）
         self._plan_signature = ""   # 上次注入的计划状态（未变则不重复注入）
         self._plan_blocked = False  # 计划被模型标记 blocked → 立即停、交给人
@@ -334,31 +332,41 @@ class CodingAgent:
         extra = {}
         if getattr(config, "REASONING_EFFORT", ""):
             extra["reasoning_effort"] = config.REASONING_EFFORT
-        for attempt in range(config.API_RETRIES):
+        for attempt in range(max(1, config.API_RETRIES)):
             try:
+                self._stream_started = False
                 if not config.STREAM:
-                    return self.client.chat.completions.create(
+                    resp = self.client.chat.completions.create(
                         model=self.model, messages=self.messages,
                         tools=self.schemas, **extra,
                     )
-                return self._consume_stream(self.client.chat.completions.create(
-                    model=self.model, messages=self.messages,
-                    tools=self.schemas, stream=True,
-                    stream_options={"include_usage": True}, **extra,
-                ))
+                else:
+                    resp = self._consume_stream(self.client.chat.completions.create(
+                        model=self.model, messages=self.messages,
+                        tools=self.schemas, stream=True,
+                        stream_options={"include_usage": True}, **extra,
+                    ))
+                # 部分后端/内容审查会返回空 choices：转成异常走 API 错误路径，
+                # 而不是让 resp.choices[0] 的 IndexError 冲出 run()（交互模式会整个退出）
+                if not getattr(resp, "choices", None):
+                    raise ValueError("API 返回空 choices（可能被内容审查拦截）")
+                return resp
             except _RETRYABLE as e:
+                # 已向用户推送过流式增量：从头重试会把半截输出再输出一遍（界面重复）
+                if getattr(self, "_stream_started", False):
+                    raise
                 # 超时不无限重试：半开连接每轮等满 API_TIMEOUT，5 次就是十分钟
                 if isinstance(e, openai.APITimeoutError):
                     timeout_failures += 1
                     if timeout_failures >= 2:
                         raise
                 last = e
-                if attempt < config.API_RETRIES - 1:
+                if attempt < max(1, config.API_RETRIES) - 1:
                     print(f"  [{self.name}] API 调用失败（{type(e).__name__}），"
                           f"{delay:.0f}s 后重试（第 {attempt + 1}/{config.API_RETRIES} 次）")
                     time.sleep(delay)
                     delay = min(delay * 2, 30)
-        raise last
+        raise last if last is not None else RuntimeError("API 调用失败")
 
     @staticmethod
     def _stdout_is_tty() -> bool:
@@ -386,9 +394,11 @@ class CodingAgent:
                 think = getattr(d, "reasoning_content", None)
                 if think and not tty:
                     print(config.THINK_SENTINEL + json.dumps(think), flush=True)
+                    self._stream_started = True
                 piece = getattr(d, "content", None)
                 if piece:
                     content += piece
+                    self._stream_started = True   # 已推送增量：中途失败不可重试
                     if tty:
                         print(piece, end="", flush=True)
                     else:
@@ -435,7 +445,7 @@ class CodingAgent:
             sig = "blocked:" + ",".join(str(s.get("id")) for s in blocked)
             if sig != self._plan_signature:
                 self._plan_signature = sig
-                journal.log_event(self.name, "plan_blocked",
+                journal.log_event(self.name, "plan_blocked", root=self.toolset.root,
                                   step=blocked[0].get("id"),
                                   reason=blocked[0].get("reason", ""),
                                   run_id=self._run_id)
@@ -478,23 +488,31 @@ class CodingAgent:
                           + "。请继续执行并用 update_plan 更新状态；全部 completed 后才能结束。"}
         self.messages.append(msg)
         self._persist(msg)
-        journal.log_event(self.name, "plan_nudge", done=done, total=total,
-                          nudge=self._plan_nudges)
+        journal.log_event(self.name, "plan_nudge", root=self.toolset.root,
+                          done=done, total=total, nudge=self._plan_nudges)
         print(f"  [{self.name}] 计划未完成（{done}/{total}），继续推进（第 {self._plan_nudges} 次提醒）")
         return True
 
-    def _refresh_system_prompt(self):
-        """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
-        会话中途的修改也能生效（字符串不变则不动，不影响上下文缓存）。"""
+    def _compose_system_prompt(self) -> str:
+        """系统提示的**唯一组装点**：__init__ 与每次刷新共用，保证段落一致。
+        旧版两处组装不一致——刷新会把信任警示与最近会话剥掉，
+        它们实际从未到达模型。"""
         inject = (_project_instructions(self.toolset.root)
                   if self.trust_status == "trusted" else "")
         handoff_note = (handoff.inject_text(self.toolset.root)
                         if self.trust_status == "trusted" else "")
         plan_note = ""
-        if self._plan_active:
+        if getattr(self, "_plan_active", False):
             import plan as PLAN
             plan_note = PLAN.contract_text(self.toolset.root)
-        new = self._system_base + inject + handoff_note + plan_note
+        return (self._system_base + getattr(self, "_project_note", "")
+                + inject + handoff_note + plan_note
+                + getattr(self, "_recent_note", ""))
+
+    def _refresh_system_prompt(self):
+        """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
+        会话中途的修改也能生效（字符串不变则不动，不影响上下文缓存）。"""
+        new = self._compose_system_prompt()
         if self.messages and self.messages[0].get("role") == "system" \
                 and self.messages[0]["content"] != new:
             self.messages[0]["content"] = new
@@ -542,7 +560,7 @@ class CodingAgent:
         else:
             self.messages.append({"role": "user", "content": task})
         self._persist(self.messages[-1])
-        journal.log_event(self.name, "run_start", task=task[:200])
+        journal.log_event(self.name, "run_start", root=self.toolset.root, task=task[:200])
         t0 = time.monotonic()
         tokens_in = tokens_out = stale_rounds = 0
         stop_reason = None
@@ -573,7 +591,9 @@ class CodingAgent:
                       f"{b.get('reason', '')}）；本次先处理你的指令，"
                       f"可用 update_plan 解除阻塞")
             # 用户在执行过程中追加的指令：注入当前对话（明确要求"调整而非重开"）
-            self._inject_guidance()
+            # worker 子代理不消化 guidance（与总代理争抢队列会把指令路由错）
+            if not getattr(self, "_no_guidance", False):
+                self._inject_guidance()
             # 上一轮工具组已闭合、本次模型调用之前，做一次压缩检查
             # （实测 token + 新增内容估算优先；无实测时压缩层做 CJK 感知估算）
             self.messages, _ = maybe_compact(
@@ -620,7 +640,8 @@ class CodingAgent:
                             if not msg.tool_calls:
                                 if self._plan_gate_on_finish():
                                     continue
-                                if self._inject_guidance():   # 收尾前到的追加指令
+                                if (not getattr(self, "_no_guidance", False)
+                        and self._inject_guidance()):   # 收尾前到的追加指令
                                     continue
                                 self.last_turns = turn + 1
                                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
@@ -676,7 +697,8 @@ class CodingAgent:
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
                 if self._plan_gate_on_finish():
                     continue
-                if self._inject_guidance():   # 收尾前到的追加指令，别留到下一轮
+                if (not getattr(self, "_no_guidance", False)
+                        and self._inject_guidance()):   # 收尾前到的追加指令，别留到下一轮
                     continue
                 self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
@@ -779,7 +801,7 @@ class CodingAgent:
     def _log_turn(self, ms: int, usage, tool_calls: int) -> None:
         """记录每轮模型调用的耗时与用量——「轨迹」时间线面板的数据来源。"""
         journal.log_event(
-            self.name, "turn", ms=max(0, int(ms)),
+            self.name, "turn", root=self.toolset.root, ms=max(0, int(ms)),
             prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
             completion_tokens=(int(getattr(usage, "completion_tokens", 0) or 0)
                                if usage else 0),
@@ -797,7 +819,7 @@ class CodingAgent:
             fields["cost_usd"] = round(
                 tokens_in / 1e6 * config.COST_PER_MTOK_IN
                 + tokens_out / 1e6 * config.COST_PER_MTOK_OUT, 4)
-        journal.log_event(self.name, "run_end", **fields)
+        journal.log_event(self.name, "run_end", root=self.toolset.root, **fields)
 
     def _dump_api_error(self, e):
         """API 崩溃现场转储：repr() 把代理字符转义成可见文本（自身安全），
@@ -809,7 +831,7 @@ class CodingAgent:
                     "messages:"]
             for i, m in enumerate(self.messages):
                 dump.append(f"  [{i}] {m.get('role')}: "
-                            f"{(m.get('content') or '')!r:.400}")
+                            f"{redact(str(m.get('content') or ''))!r:.400}")
                 if m.get("tool_calls"):
                     dump.append(f"      tool_calls: "
                                 f"{[c['function']['name'] for c in m['tool_calls']]}")
@@ -873,7 +895,8 @@ class CodingAgent:
                                    + chr(10) + text[:2000])}
                 self.messages.append(msg)
                 self._persist(msg)
-                journal.log_event(self.name, "guidance", text=text[:200])
+                journal.log_event(self.name, "guidance", root=self.toolset.root,
+                                  text=text[:200])
                 print(f"  [{self.name}] 收到追加指令: {text[:80]}")
                 n += 1
             return n
@@ -945,14 +968,16 @@ class CodingAgent:
             _, props, func = self.registry[name]
             args = json.loads(call.function.arguments or "{}")
             args = {k: v for k, v in args.items() if k in props}  # 忽略模型多余的参数
-            args_str = json.dumps(args, ensure_ascii=False)[:300]
+            args_str = json.dumps(args, ensure_ascii=False)
+            args_brief = args_str[:300]
             # ① 权限规则（deny 拦截 / ask 确认；子代理的 ask 等同拒绝）
+            # 注意用完整参数串匹配：截断到 300 字符时，超长参数可绕过路径/内容规则
             if config.PERMISSIONS_ENABLE:
                 verdict = hooks.check_permissions(name, args_str)
                 if verdict:
                     kind, detail = verdict
                     if kind == "deny":
-                        journal.log_event(self.name, "tool", tool=name,
+                        journal.log_event(self.name, "tool", tool=name, root=self.toolset.root,
                                           ok=False, error=f"deny: {detail}")
                         return f"被权限规则拦截: {detail}"
                     if kind == "ask":
@@ -960,10 +985,13 @@ class CodingAgent:
                             return (f"被权限规则拦截（ask 规则对子代理等同拒绝）: {detail}")
                         if config.APPROVAL_MODE == "yolo":
                             journal.log_event(self.name, "tool", tool=name,
+                                              root=self.toolset.root,
                                               ok=True, note="yolo auto-approve ask")
-                        elif input(f"⚠ 权限规则要求确认 [y/N] {name}（{detail}）\n> "
-                                   ).strip().lower() not in ("y", "yes"):
+                        # 走 _confirm（broker 感知）：裸 input() 会与 stdin_broker
+                        # 的读线程抢 stdin——用户的 y 被读线程抢走，这里永远等不到
+                        elif not _confirm(f"⚠ 权限规则要求确认 [y/N] {name}（{detail}）\n> "):
                             journal.log_event(self.name, "tool", tool=name,
+                                              root=self.toolset.root,
                                               ok=False, error="ask declined")
                             return "用户拒绝了该命令，未执行"
             # ② 用户钩子（fail-closed，见 hooks.py）
@@ -971,19 +999,20 @@ class CodingAgent:
                 blocked = hooks.run_before_tool_call(self.name, name, args_str)
                 if blocked:
                     journal.log_event(self.name, "tool", tool=name,
+                                      root=self.toolset.root,
                                       ok=False, error=blocked[:120])
                     return blocked
             self._print_tool_call(name, args)
             result = str(func(**args))
-            journal.log_event(self.name, "tool", tool=name,
-                              args=json.dumps(args, ensure_ascii=False)[:300],
+            journal.log_event(self.name, "tool", tool=name, root=self.toolset.root,
+                              args=args_brief,
                               ms=int((time.monotonic() - t0) * 1000),
                               out_chars=len(result), run_id=self._run_id)
             return result
         except Exception as e:              # 工具报错也喂回给模型，让它自己调整
             error = f"工具执行错误: {type(e).__name__}: {e}"
-            journal.log_event(self.name, "tool", tool=name, ok=False,
-                              error=str(e)[:200],
+            journal.log_event(self.name, "tool", tool=name, root=self.toolset.root,
+                              ok=False, error=str(e)[:200],
                               ms=int((time.monotonic() - t0) * 1000))
             return error
 
@@ -1033,6 +1062,7 @@ def main():
             sys.exit(f"文件夹不存在: {target}")
         os.chdir(target)
         config._load_dotenv(".env")          # 目标项目的 .env 仅补充未设置的项
+        config.reload()                      # chdir 后重绑模块常量，否则配置被静默忽略
         argv = argv[2:]
     if argv and argv[0] == "--undo":                 # 撤销最近 n 次工具写/改
         n = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 1
@@ -1191,7 +1221,10 @@ def _maybe_transition_to_exec(agent):
     if ans.startswith("a"):                   # ② 保留上下文：继承消息历史
         exec_agent.messages = [exec_agent.messages[0]] + [
             m for m in agent.messages[1:]]
+        for m in exec_agent.messages[1:]:     # 继承的历史落盘：--resume 才不丢上下文
+            exec_agent._persist(m)
     exec_agent.attach_plan()                  # ③ 注入契约
+    exec_agent._persist(exec_agent.messages[0])   # 契约化后的 system 提示也落盘
     agent.close()
     print("[执行] 开始按计划实施…")
     exec_agent.run("按已批准的计划开始实施。完成一步就用 update_plan 更新状态。")

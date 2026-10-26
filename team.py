@@ -86,7 +86,8 @@ class TeamAgent:
                 key = f"worker:{worker_id}"          # resume：恢复该子代理的记忆
                 if key in self._loaded:
                     agent.messages = self._loaded.pop(key)
-                self.workers[worker_id] = agent
+                agent._no_guidance = True   # 追加指令只由总代理消化：worker 线程
+                self.workers[worker_id] = agent  # 争抢 guidance 队列会把指令路由错
             return self.workers[worker_id]
 
     # ---------- 总代理可调度的工具 ----------
@@ -143,6 +144,10 @@ class TeamAgent:
             clash = set(ids) & self._busy
             if clash:
                 return f"{sorted(clash)} 号子代理正在忙，请调整分配"
+            fused = [w for w in ids if self._worker_fails.get(w, 0) >= 3]
+            if fused:                     # 与 dispatch 同规则：熔断中的子代理不再接任务
+                return (f"{fused} 号子代理已连续失败 3 次，熔断中。"
+                        f"请改派其他子代理，或把任务拆小后重试")
             self._busy |= set(ids)
         results = [None] * len(pairs)
 
@@ -151,6 +156,8 @@ class TeamAgent:
                 results[i] = self._get_worker(wid).run(task)
             except Exception as e:      # 单个线程失败不影响其他子代理
                 results[i] = f"执行异常: {type(e).__name__}: {e}"
+                with self._lock:
+                    self._worker_fails[wid] = self._worker_fails.get(wid, 0) + 1
             finally:
                 with self._lock:
                     self._busy.discard(wid)
@@ -161,6 +168,10 @@ class TeamAgent:
             t.start()
         for t in threads:
             t.join()
+        for (w, _), r in zip(pairs, results):
+            if r is None:                 # run 返回 None（达上限/中止）同样计入熔断
+                with self._lock:
+                    self._worker_fails[w] = self._worker_fails.get(w, 0) + 1
         blocks = [f"----- {w} 号子代理报告 -----\n{redact(r or '（未给出总结，可能达到轮数上限）')}"
                   for (w, _), r in zip(pairs, results)]
         return "\n\n".join(blocks)
@@ -176,21 +187,23 @@ class TeamAgent:
         if not s.exists():
             raise FileNotFoundError(f"源不存在: {s}")
         d = (self.root / dest).resolve()
+        if d == self.root:
+            # dest 为空或 "." 时会把整个 worker 目录（含 workspace 嵌套）merge 进项目根
+            raise PermissionError("dest 不能是项目根目录")
         if d != self.root and self.root not in d.parents:
             raise PermissionError(f"dest 越界（只能在主项目内）: {dest}")
         if s.is_dir():
-            for old in sorted(d.glob("**/*")) if d.exists() else []:
-                if old.is_file():
-                    snapshot.save(self.root, old.relative_to(self.root).as_posix(),
-                                  old.read_bytes())
+            if d.exists():                # 整树备份（一条记录），不受快照 100 份上限影响
+                snapshot.save_dir(self.root, dest)
             d.mkdir(parents=True, exist_ok=True)
             shutil.copytree(s, d, dirs_exist_ok=True)
-            return f"已把目录 {src} 从 worker-{worker} 集成到 {dest}（覆盖文件已快照）"
+            return f"已把目录 {src} 从 worker-{worker} 集成到 {dest}（覆盖内容已快照）"
         d.parent.mkdir(parents=True, exist_ok=True)
-        if d.exists():
+        existed = d.exists()
+        if existed:
             snapshot.save(self.root, dest, d.read_bytes())
         shutil.copy2(s, d)
-        return f"已把 {src} 从 worker-{worker} 集成到 {dest}" + ("（原文件已快照）" if d.exists() else "")
+        return f"已把 {src} 从 worker-{worker} 集成到 {dest}" + ("（原文件已快照）" if existed else "")
 
     # ---------- 入口 ----------
 
@@ -254,8 +267,10 @@ class TeamAgent:
         d = Path(config.SESSION_DIR)
         d.mkdir(parents=True, exist_ok=True)
         path = d / "team-state.json"
-        path.write_text(json.dumps(strip_surrogates(state), ensure_ascii=False),
-                        encoding="utf-8")
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(strip_surrogates(state), ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)         # 原子替换：崩溃不会丢掉整份团队状态
         rel = f"{config.SESSION_DIR}/team-state.json"
         if not _stdout_is_tty():
             print(f"团队状态已保存: {rel}")
@@ -309,6 +324,7 @@ def main():
             sys.exit(f"文件夹不存在: {target}")
         os.chdir(target)
         config._load_dotenv(".env")
+        config.reload()               # chdir 后重绑：import 时已固化的常量不会自己变
         argv = argv[2:]
     if argv and argv[0] == "--resume":
         try:
@@ -320,13 +336,13 @@ def main():
     else:
         team = TeamAgent()
         rest = argv
-    if rest:
-        team.run(" ".join(rest))
-    else:
-        print(f"多智能体团队已启动（1 总代理[模型: {config.PLANNER_MODEL}] + "
-              f"按需创建的子代理[模型: {config.MODEL}]，上限 {config.NUM_WORKERS} 个）")
-        print("输入任务开始，输入 exit 退出。")
-        try:
+    try:
+        if rest:
+            team.run(" ".join(rest))
+        else:
+            print(f"多智能体团队已启动（1 总代理[模型: {config.PLANNER_MODEL}] + "
+                  f"按需创建的子代理[模型: {config.MODEL}]，上限 {config.NUM_WORKERS} 个）")
+            print("输入任务开始，输入 exit 退出。")
             while True:
                 try:
                     task, images = parse_task_line(
@@ -338,8 +354,8 @@ def main():
                 if not task or task.lower() in ("exit", "quit"):
                     break
                 team.run(task, images=images)
-        finally:
-            team.close()              # 清理各代理的 MCP 子进程
+    finally:
+        team.close()              # 清理各代理的 MCP 子进程（一次性任务路径同样覆盖）
 
 
 if __name__ == "__main__":

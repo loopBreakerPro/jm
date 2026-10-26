@@ -23,6 +23,8 @@ STREAM = os.environ.get("STREAM", "1") != "0"
 DELTA_SENTINEL = "@@PI-DELTA@@"
 # 工具调用事件行：界面据此渲染可折叠面板（长参数不再硬截断）
 TOOL_SENTINEL = "@@PI-TOOL@@"
+# 编辑完成事件行：界面据此渲染紧凑的「编辑 <文件> +N -N」彩色列表
+EDIT_SENTINEL = "@@PI-EDIT@@"
 # 计划事件行：界面据此刷新计划卡片
 PLAN_SENTINEL = "@@PI-PLAN@@"
 # 活动状态事件（thinking/idle）：界面据此显示旋转指示器
@@ -80,7 +82,9 @@ def _load_dotenv(path) -> None:
 # 打包成 exe 后随 exe 所在目录走）；当前目录的 .env 只补充覆盖剩余未设置的项
 _HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent
-PI_DIR = _HERE               # 信任决策/凭据等随安装目录（供 trust.py 等使用）
+PI_DIR = Path(os.environ.get("PI_DIR") or _HERE)
+# 信任决策/凭据等随安装目录（供 trust.py 等使用）；PI_DIR 环境变量可整体重定向
+# （测试隔离依赖它：conftest 设 PI_DIR 后信任写入进临时目录而不是生产库）
 _load_dotenv(_HERE / ".env")
 _load_dotenv(".env")
 
@@ -88,6 +92,16 @@ _load_dotenv(".env")
 API_KEY = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
 BASE_URL = os.environ.get("BASE_URL", "https://open.bigmodel.cn/api/paas/v4/")
 MODEL = os.environ.get("MODEL", "glm-4.6")
+
+
+def reload() -> None:
+    """重读凭据/模型配置。-C 切换项目目录后 _load_dotenv 只写 os.environ，
+    import 时已绑定的模块常量不会自己变——目标项目 .env 的密钥/模型会被静默忽略。"""
+    global API_KEY, BASE_URL, MODEL, PLANNER_MODEL
+    API_KEY = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+    BASE_URL = os.environ.get("BASE_URL", "https://open.bigmodel.cn/api/paas/v4/")
+    MODEL = os.environ.get("MODEL", "glm-4.6")
+    PLANNER_MODEL = os.environ.get("PLANNER_MODEL") or MODEL
 
 # 单次任务最多允许的模型往返轮数（每轮可含多个工具调用）
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "40"))

@@ -27,6 +27,9 @@ from pathlib import Path
 import config
 from tools import _child_env
 
+# 按 mtime 缓存：每次工具调用都重读盘解析纯属浪费（每次 run 有几十次工具调用）
+_cache = {"perm": None, "perm_mtime": None, "hooks": None, "hooks_mtime": None}
+
 
 def _policy_path() -> Path:
     return Path(config.PI_DIR) / "permissions.json"
@@ -43,13 +46,21 @@ def load_permissions():
     if not f.exists():
         return {"deny": [], "ask": [], "warn": ""}
     try:
+        m = f.stat().st_mtime_ns
+    except OSError:
+        m = None
+    if m is not None and _cache["perm_mtime"] == m:
+        return _cache["perm"]
+    try:
         d = json.loads(f.read_text(encoding="utf-8"))
-        return {"deny": [str(p) for p in d.get("deny") or []],
-                "ask": [str(p) for p in d.get("ask") or []],
-                "warn": ""}
+        pol = {"deny": [str(p) for p in d.get("deny") or []],
+               "ask": [str(p) for p in d.get("ask") or []],
+               "warn": ""}
     except Exception as e:
-        return {"deny": [], "ask": [],
-                "warn": f"permissions.json 解析失败已忽略（内建防护不受影响）: {e}"}
+        pol = {"deny": [], "ask": [],
+               "warn": f"permissions.json 解析失败已忽略（内建防护不受影响）: {e}"}
+    _cache["perm"], _cache["perm_mtime"] = pol, m
+    return pol
 
 
 def check_permissions(tool: str, args_str: str):
@@ -80,10 +91,18 @@ def load_hooks():
     if not f.exists():
         return {}
     try:
+        m = f.stat().st_mtime_ns
+    except OSError:
+        m = None
+    if m is not None and _cache["hooks_mtime"] == m:
+        return _cache["hooks"]
+    try:
         d = json.loads(f.read_text(encoding="utf-8"))
-        return {"before_tool_call": [str(c) for c in d.get("before_tool_call") or []]}
+        hooks_cfg = {"before_tool_call": [str(c) for c in d.get("before_tool_call") or []]}
     except Exception:
-        return {}                         # 钩子配置坏 = 当作没有钩子（内建防线仍在）
+        hooks_cfg = {}                    # 钩子配置坏 = 当作没有钩子（内建防线仍在）
+    _cache["hooks"], _cache["hooks_mtime"] = hooks_cfg, m
+    return hooks_cfg
 
 
 def run_before_tool_call(agent_name: str, tool: str, args_str: str, timeout: int = 10):

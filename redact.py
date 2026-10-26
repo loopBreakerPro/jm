@@ -8,11 +8,18 @@ import re
 
 # (标签, 正则, 替换) —— redact() 与 scan_secrets() 共用
 _RULES = [
+    ("私钥块", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+                          r"-----END [A-Z ]*PRIVATE KEY-----"), "-----PRIVATE KEY***-----"),
     ("api_key", re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "sk-***"),
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36}\b"), "gh***"),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "github_pat***"),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "AIza***"),
+    ("slack_token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"), "xox***"),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*"), "JWT***"),
+    # 凭据值允许"带引号的完整串"（引号内可含空格），否则 token: "abc def" 只遮住前半段
     ("凭据", re.compile(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key|auth)"
-                        r"(\s*[=:]\s*)[\"']?([^\s\"',;]+)"), r"\1\2***"),
+                        r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"',;]+)"), r"\1\2***"),
     ("bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{10,}"), "Bearer ***"),
     ("url凭据", re.compile(r"(://[^/\s:@]+):[^/\s@]+@"), r"\1:***@"),
     ("邮箱", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "***@***"),
@@ -49,7 +56,8 @@ def strip_surrogates(obj):
     if isinstance(obj, str):
         return obj.encode("utf-8", "ignore").decode("utf-8")
     if isinstance(obj, dict):
-        return {k: strip_surrogates(v) for k, v in obj.items()}
+        # key 也可能带 lone surrogate（模型输出的 JSON 对象），一并剥离
+        return {strip_surrogates(k): strip_surrogates(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [strip_surrogates(v) for v in obj]
     return obj

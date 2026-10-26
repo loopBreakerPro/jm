@@ -11,29 +11,70 @@
 import itertools
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import config
 from tools import _child_env
 
+REQUEST_TIMEOUT = 30.0        # 每个 JSON-RPC 请求的超时（秒），防服务器 hang 死引擎
+
 
 class McpClient:
-    def __init__(self, name, argv):
+    def __init__(self, name, argv, timeout=REQUEST_TIMEOUT):
         self.name = name
+        self.timeout = timeout
         # 与 run_command 同规则：净化环境（密钥类变量默认不透传，ENV_ALLOW 豁免）
         kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
                   "stderr": subprocess.PIPE, "text": True, "encoding": "utf-8",
-                  "env": _child_env()}
+                  "errors": "replace", "env": _child_env()}
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         self.proc = subprocess.Popen(argv, **kwargs)
         self._ids = itertools.count(1)
-        self._request("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "jm", "version": "1.0"}})
-        self._notify("notifications/initialized", {})
+        self._msgs = queue.Queue()
+        self._tools = None
+        # stdout 读取线程：_request 从队列取消息并带超时——readline 本身无法设超时，
+        # 没有 reader 线程时服务器 hang 死会让整个引擎无限期阻塞
+        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
+        # stderr 必须持续排空：写满管道缓冲（约 64KB）会反过来阻塞服务器进程，
+        # 服务器停摆后 _read 也就永远等不到响应
+        self._drainer = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._reader.start()
+        self._drainer.start()
+        try:
+            self._request("initialize", {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "jm", "version": "1.0"}})
+            self._notify("notifications/initialized", {})
+        except Exception:
+            self.close()                  # 握手失败也要回收已启动的子进程
+            raise
+
+    # ---------- 后台泵 ----------
+
+    def _pump_stdout(self):
+        try:
+            for line in self.proc.stdout:
+                try:
+                    self._msgs.put(json.loads(line))
+                except ValueError:
+                    continue              # banner/日志等非 JSON 行：跳过
+        except Exception:
+            pass
+        finally:
+            self._msgs.put(None)          # EOF 哨兵：唤醒仍在等待的请求
+
+    def _drain_stderr(self):
+        try:
+            for _ in self.proc.stderr:
+                pass
+        except Exception:
+            pass
 
     # ---------- JSON-RPC 2.0 基础 ----------
 
@@ -41,17 +82,24 @@ class McpClient:
         self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
 
-    def _read(self):
-        line = self.proc.stdout.readline()
-        if not line:
+    def _read(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"MCP 服务器 {self.name} 响应超时（{self.timeout:g}s）")
+        try:
+            msg = self._msgs.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError(f"MCP 服务器 {self.name} 响应超时（{self.timeout:g}s）")
+        if msg is None:
             raise ConnectionError(f"MCP 服务器 {self.name} 无响应（进程可能已退出）")
-        return json.loads(line)
+        return msg
 
     def _request(self, method, params):
         rid = next(self._ids)
         self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        deadline = time.monotonic() + self.timeout
         while True:
-            msg = self._read()
+            msg = self._read(deadline)
             if msg.get("id") == rid:
                 if "error" in msg:
                     raise RuntimeError(f"MCP 错误（{self.name}.{method}）: {msg['error']}")
@@ -64,16 +112,27 @@ class McpClient:
     # ---------- MCP 方法 ----------
 
     def list_tools(self):
-        return self._request("tools/list", {}).get("tools", [])
+        # 缓存首次结果：load_servers 打印与注册共用一次调用（list_tools 原本被调两次）
+        if self._tools is None:
+            self._tools = self._request("tools/list", {}).get("tools", [])
+        return self._tools
 
     def call(self, name, arguments):
         result = self._request("tools/call", {"name": name, "arguments": arguments or {}})
         texts = [c.get("text", "") for c in result.get("content", [])
                  if c.get("type") == "text"]
         joined = "\n".join(t for t in texts if t)
-        return joined or ("（工具调用失败）" if result.get("isError") else "（工具未返回文本）")
+        if result.get("isError"):
+            # 带失败标记返回，模型不会把失败调用当成功
+            return "（工具报错）" + (": " + joined if joined else "")
+        return joined or "（工具未返回文本）"
 
     def close(self):
+        try:                              # 先关 stdin，给服务器优雅退出的机会
+            if self.proc.stdin and not self.proc.stdin.closed:
+                self.proc.stdin.close()
+        except Exception:
+            pass
         try:
             self.proc.terminate()
             self.proc.wait(timeout=3)
@@ -82,6 +141,10 @@ class McpClient:
                 self.proc.kill()
             except Exception:
                 pass
+        try:
+            self.proc.wait(timeout=2)
+        except Exception:
+            pass
 
 
 def load_servers():
@@ -89,7 +152,14 @@ def load_servers():
     p = Path(config.MCP_CONFIG)
     if not p.exists():
         return []
-    servers = (json.loads(p.read_text(encoding="utf-8")).get("servers") or {})
+    try:
+        servers = (json.loads(p.read_text(encoding="utf-8")).get("servers") or {})
+    except (OSError, ValueError) as e:
+        # 配置损坏不能让引擎起不来（与"单个服务器失败不影响其余"同一原则）
+        print(f"  [mcp] 配置 {config.MCP_CONFIG} 解析失败，已忽略: {e}")
+        return []
+    if not isinstance(servers, dict):
+        return []
     clients = []
     for name, sc in servers.items():
         try:

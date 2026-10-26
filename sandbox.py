@@ -14,6 +14,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -26,8 +27,9 @@ CONTAINER_APP = "/app"
 ENGINE_SOURCES = (
     "agent.py", "team.py", "config.py", "tools.py", "compact.py", "redact.py",
     "journal.py", "session.py", "snapshot.py", "trust.py", "hooks.py",
-    "mcp.py", "review.py",
+    "mcp.py", "review.py", "handoff.py", "stdin_broker.py", "plan.py",
 )
+# handoff.py：agent.py 顶层 import；stdin_broker.py：main/工具确认通道；plan.py：计划模式
 
 DOCKERFILE = """FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8

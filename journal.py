@@ -35,10 +35,12 @@ def cleanup_old_files(root, days: int = None):
     return removed
 
 
-def log_event(agent: str, kind: str, **fields) -> None:
+def log_event(agent: str, kind: str, root=None, **fields) -> None:
     if not config.STEP_LOG:
         return
-    log_dir = Path(config.LOG_DIR)
+    # root 缺省时回退 CWD（CLI 下 cwd=项目根，行为不变）；GUI 等进程内调用
+    # 必须传 root——否则事件写进 GUI 目录而非项目，review/cleanup 都读不到
+    log_dir = (Path(root) / config.LOG_DIR) if root else Path(config.LOG_DIR)
     log_dir.mkdir(parents=True, exist_ok=True)
     fp = log_dir / "steps.jsonl"
     try:

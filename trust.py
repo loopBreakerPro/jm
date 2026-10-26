@@ -8,6 +8,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import config
@@ -21,26 +22,43 @@ def _norm(root) -> str:
     return os.path.normcase(str(Path(root).resolve()))
 
 
-def _load() -> dict:
+def _load():
+    """返回信任表 dict。文件不存在或内容损坏（现场已备份为 .json.corrupt）返回 {}；
+    暂时不可读（Windows 下被另一进程短暂占用）返回 None——调用方不得把 None
+    当空表写回，否则一次读失败就会用单条记录清空整个信任库。"""
     f = _store_path()
     if not f.exists():
         return {}
-    try:
-        return json.loads(f.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    for _ in range(3):
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            try:
+                f.replace(f.with_suffix(".json.corrupt"))
+            except OSError:
+                pass
+            return {}
+        except OSError:
+            time.sleep(0.05)
+    return None
 
 
 def _save(data: dict) -> None:
+    f = _store_path()
     try:
-        _store_path().write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except Exception:
+        f.parent.mkdir(parents=True, exist_ok=True)   # PI_DIR 指向新目录时（测试/首装）
+        tmp = f.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, f)                    # 原子替换：崩溃/断电不会留下半个文件
+    except OSError:
         pass
 
 
 def status(root) -> str:
     """nearest-parent 回退：先查本项目，再逐级向上找父目录的信任决策。"""
     data = _load()
+    if not data:
+        return "unknown"
     p = Path(_norm(root))
     while True:
         if str(p) in data and data[str(p)] is not None:
@@ -53,6 +71,8 @@ def status(root) -> str:
 
 def set_trust(root, trusted: bool) -> None:
     data = _load()
+    if data is None:                          # 现有库读不出来：宁可放弃也不覆盖
+        return
     data[_norm(root)] = bool(trusted)
     _save(data)
 

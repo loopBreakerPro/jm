@@ -129,7 +129,10 @@ def _summarize(call: dict, content: str) -> str:
     if exit_code is not None:
         bits.append(f"exit_code={exit_code}")
     if name in ("write_file", "edit_file") and isinstance(args.get("path"), str):
-        bits.append(f"effect={'wrote' if name == 'write_file' else 'edited'}:{redact(args['path'])}")
+        # path 截断：超长 path 会让占位符本身巨大，且已带 COMPACT_MARK 被幂等跳过、
+        # 永不再折，压缩失效
+        bits.append(f"effect={'wrote' if name == 'write_file' else 'edited'}:"
+                    f"{redact(args['path'][:200])}")
     else:
         for key in ("path", "src", "dest", "pattern", "cmd"):
             v = args.get(key)

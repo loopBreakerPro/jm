@@ -35,12 +35,14 @@ def path_for(root) -> Path:
 
 
 def read(root) -> str:
-    """读交接笔记：优先 .jm/，旧项目回退 .pi/（改名兼容）。"""
+    """读交接笔记：优先 .jm/，旧项目回退 .pi/（改名兼容）。
+    UnicodeDecodeError 是 ValueError 不是 OSError——记事本存成 GBK 的 handoff.md
+    属于预期输入，按空笔记处理而不是让启动/收尾崩溃。"""
     for rel in (HANDOFF_REL, LEGACY_HANDOFF_REL):
         p = Path(root) / rel
         try:
             if p.exists():
-                return p.read_text(encoding="utf-8")
+                return p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
     return ""
@@ -67,7 +69,7 @@ def draft_from_state(root, goal: str = "", changes=None, refusals=None,
                   redact(strip_surrogates(last_summary.strip()[:800])), ""]
     if extra_notes:
         lines += ["## 模型补充（失败方案及原因 / 下一步）",
-                  strip_surrogates(extra_notes.strip())[:1200], ""]
+                  redact(strip_surrogates(extra_notes.strip()))[:1200], ""]
     return "\n".join(lines)
 
 
@@ -77,10 +79,10 @@ def write(root, content: str) -> Path:
     # 保留上一版，便于回溯
     if p.exists():
         try:
-            prev = p.read_text(encoding="utf-8")
+            prev = p.read_text(encoding="utf-8", errors="replace")
             if prev.strip():
                 (p.parent / "handoff.prev.md").write_text(prev, encoding="utf-8")
-        except OSError:
+        except (OSError, ValueError):
             pass
     p.write_text(content.rstrip() + "\n", encoding="utf-8")
     return p

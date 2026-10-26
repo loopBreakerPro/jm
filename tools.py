@@ -35,9 +35,16 @@ IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__",
                ".venv", "venv", ".idea", ".vscode", "dist", "build", ".pytest_cache",
                "sessions", "logs", "snapshots"}
 
-# 需要确认（main）/拦截（worker）的危险命令
+# 需要确认（main）/拦截（worker）的危险命令。
+# rm -rf 类用前瞻匹配"递归+强删"组合（开关任意顺序/合并/分离均可命中，
+# 堵住 rm -fr / rm -r -f / -R -F 的旁路）；rd/del 的 /s /q 开关同理不要求相邻
 DANGEROUS_CMD = re.compile(
-    r"rm\s+-rf|rd\s+/s|del\s+/[sq]|format\s+[a-z]:"
+    r"rm\s+-rf"
+    r"|\brm\b(?=[^\n&|;]*\s-\w*r)(?=[^\n&|;]*\s-\w*f)"          # rm 同时带 -r/-f（任意形式）
+    r"|\brm\b(?=[^\n&|;]*\s--recursive\b)(?=[^\n&|;]*\s--force\b)"
+    r"|\b(?:rd|rmdir)\b(?=[^\n&|;]*\s/s\b)"
+    r"|\bdel\b(?=[^\n&|;]*\s/[sq]\b)"
+    r"|format\s+[a-z]:"
     r"|git\s+reset\s+--hard"
     r"|git\s+push\b"                                   # 任何 push 都需审批，不自动 push
     r"|git\s+(rebase|cherry-pick|filter-branch|stash\s+drop)\b"   # 不改写历史
@@ -55,6 +62,10 @@ DANGEROUS_CMD = re.compile(
     r"|\b(mysql|psql|sqlcmd|redis-cli)\b[^&|]*\b(DROP\s+(DATABASE|TABLE)|TRUNCATE|FLUSHALL|FLUSHDB)\b",
     re.IGNORECASE,
 )
+
+# git 全局选项前缀（git -C dir push 原本会绕过 \bgit\s+push\b 的相邻匹配）
+_GIT_GLOBAL_OPTS = re.compile(
+    r"(?i)\bgit\s+(?:-c\s+\S+\s+|-C\s+\S+\s+|--no-pager\s+)+")
 
 # 独立出现的环境变量导出命令（dump 全部环境变量，可能带出密钥）。
 # 锚定行首：避免误伤 "python -m venv env" 这类以 env 结尾的正常命令
@@ -283,7 +294,6 @@ class Toolset:
         self.reported_changes = set()  # 已在"测试运行摘要"里报告过的文件
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}
-        self._read_content_cache = {}              # path -> st_mtime_ns，外部修改检测
         self._extra_ignores = self._load_gitignore()
 
     def _load_gitignore(self):
@@ -332,11 +342,27 @@ class Toolset:
                 return False
         return True
 
+    def _check_glob_scope(self, pattern: str):
+        """glob/grep 的搜索范围越界（如 ../*）给友好拒绝，避免 _searchable 的
+        relative_to 抛出难懂的裸 ValueError。"""
+        try:
+            base = Path(pattern) if Path(pattern).is_absolute() else self.root / pattern
+            norm = base.resolve()
+        except OSError:
+            return None
+        if norm != self.root and self.root not in norm.parents:
+            return f"搜索范围越界（只能在 {self.root} 内）: {pattern}"
+        return None
+
     # ---------- 命令防护 ----------
 
     @staticmethod
     def _is_dangerous(cmd: str) -> bool:
-        return bool(DANGEROUS_CMD.search(cmd) or _ENV_DUMP.search(cmd))
+        if DANGEROUS_CMD.search(cmd) or _ENV_DUMP.search(cmd):
+            return True
+        # git 全局选项归一后再匹配一次：git -C x push / git -c k=v push 不再绕过
+        flat = _GIT_GLOBAL_OPTS.sub("git ", cmd)
+        return flat != cmd and bool(DANGEROUS_CMD.search(flat))
 
     def _net_allowed(self, cmd: str) -> bool:
         hosts = [h.rsplit("@", 1)[-1].split(":")[0].lower()      # 去 user@ 与端口
@@ -461,9 +487,23 @@ class Toolset:
         return None
 
     def _log_edit(self, path: Path, old: str, new: str) -> None:
-        diff = "\n".join(list(difflib.unified_diff(
-            old.splitlines(), new.splitlines(), lineterm="", n=1))[:40])
-        journal.log_event(self.name, "edit", path=path.name, diff=diff)
+        """编辑落盘后的两件事：journal 记 diff（脱敏、截断，供审查/回放）；
+        非 TTY 时发 @@PI-EDIT@@ 协议行（GUI 渲染成「编辑 <文件> +N -N」紧凑列表）。"""
+        full = list(difflib.unified_diff(
+            old.splitlines(), new.splitlines(), lineterm="", n=1))
+        journal.log_event(self.name, "edit", root=self.root, path=path.name,
+                          diff="\n".join(full[:40]))
+        if _is_tty():
+            return                      # 终端已有工具调用行，不再重复刷一行
+        added = sum(1 for l in full if l.startswith("+") and not l.startswith("+++"))
+        deleted = sum(1 for l in full if l.startswith("-") and not l.startswith("---"))
+        try:
+            shown = path.relative_to(self.root).as_posix()
+        except ValueError:
+            shown = path.name
+        payload = json.dumps({"file": shown, "added": added, "deleted": deleted},
+                             ensure_ascii=False)
+        print(config.EDIT_SENTINEL + payload, flush=True)
 
     def close_services(self): self._bg_jobs = {} if hasattr(self,"_bg_jobs") else None
 
@@ -520,10 +560,6 @@ class Toolset:
         limit = max(1, int(limit or 2000))
         text, bom, _ = self._read_text_meta(p)
         self._seen[p] = p.stat().st_mtime_ns
-        try:
-            self._read_content_cache[p] = text
-        except Exception:
-            pass
         self.read_keys.add(f"read:{p.as_posix()}:{offset}")   # 探索进度：新区域才算新
         lines = text.splitlines()
         selected = lines[offset - 1: offset - 1 + limit]
@@ -564,9 +600,10 @@ class Toolset:
             rejected = self._diff_review(p, old_text, content)
             if rejected:
                 return rejected
-        snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
-        self._write_text_meta(p, content, bom, crlf)
-        self._seen[p] = p.stat().st_mtime_ns
+        with _file_lock(p):                   # 与 edit_file 同规则：同文件写入串行化
+            snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
+            self._write_text_meta(p, content, bom, crlf)
+            self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1
         self._note_change(p)
         self._log_edit(p, old_bytes.decode("utf-8", "replace") if old_bytes else "", content)
@@ -678,11 +715,18 @@ class Toolset:
 
     @staticmethod
     def _delete_targets(cmd: str):
-        """从删除命令中提取界内目标（剥离引号与 /s /q /f -r 等开关）。"""
+        """从删除命令中提取界内目标（剥离引号与 /s /q /f -r 等开关）。
+        用 shlex 解析：按空白 split 会把 `del "a b.txt"` 拆成两个错误目标——
+        实际删除了却没有备份、没有确认。"""
+        import shlex
         targets = []
         for m in _DELETE_RE.finditer(cmd):
-            for tok in m.group(1).split():
-                tok = tok.strip('"')
+            try:
+                toks = shlex.split(m.group(1), posix=False)
+            except ValueError:
+                toks = m.group(1).split()
+            for tok in toks:
+                tok = tok.strip('"').strip("'")
                 if not tok or tok.startswith(("/", "-")) or tok.upper() in _DEVICE_NAMES:
                     continue
                 targets.append(tok)
@@ -690,18 +734,22 @@ class Toolset:
 
     def _backup_delete_targets(self, cmd: str):
         """删除类命令：先备份根目录内的既有目标（文件或整目录），实现
-        「没成功之前先备份，随时可 --undo 回滚」。越界目标不快照
-        （由危险清单与人工确认把守）。"""
+        「没成功之前先备份，随时可 --undo 回滚」。越界与含未展开环境变量的
+        目标直接拒绝（cmd 执行时才展开 %VAR%，实际位置无法校验或备份）。"""
         for t in self._delete_targets(cmd):
+            if "%" in t:
+                return (f"已拦截：删除目标含未展开的环境变量，实际位置无法校验: {t}")
             tp = Path(t)
             tp = (self.root / tp).resolve() if not tp.is_absolute() else tp.resolve()
             if tp == self.root or self.root not in tp.parents:
-                continue
+                return (f"已拦截：删除目标越界（{self.name} 只能删除 "
+                        f"{self.root} 内的文件）: {t}")
             rel = tp.relative_to(self.root).as_posix()
             if tp.is_dir():
                 snapshot.save_dir(self.root, rel)
             elif tp.is_file():
                 snapshot.save(self.root, rel, tp.read_bytes())
+        return None
 
     def _guard_redirects(self, cmd: str):
         """shell 重定向目标：写出根目录的拒绝；界内目标执行前先快照（含新建，
@@ -710,6 +758,11 @@ class Toolset:
             t = m.group(1).strip('"')
             if not t or t.upper() in _DEVICE_NAMES:
                 continue
+            if "%" in t:
+                # %VAR% 在 cmd 执行时才展开：按字面路径判界是假的——
+                # echo x > %APPDATA%\pwn.txt 实际写出沙箱，且快照落空
+                return (f"已拦截：重定向目标含未展开的环境变量"
+                        f"（执行时才展开，无法校验边界）: {t}")
             tp = Path(t)
             tp = (self.root / tp).resolve() if not tp.is_absolute() else tp.resolve()
             if tp != self.root and self.root not in tp.parents:
@@ -720,6 +773,23 @@ class Toolset:
                               tp.read_bytes() if (tp.exists() and tp.is_file()) else None)
         return None
 
+    @staticmethod
+    def _decode_output(data) -> str:
+        """命令输出解码：UTF-8 优先，失败回退系统本地编码。中文 Windows 的
+        cmd 内建命令/本地化编译器输出 GBK(cp936)，按 UTF-8 硬解会全部变 U+FFFD，
+        模型只能基于乱码做诊断。"""
+        if not data:
+            return ""
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            import locale
+            try:
+                return data.decode(locale.getpreferredencoding(False) or "utf-8",
+                                   "replace")
+            except (LookupError, UnicodeDecodeError):
+                return data.decode("utf-8", "replace")
+
     def run_command(self, cmd: str, timeout: int = 120) -> str:
         """在根目录执行 shell 命令。独立进程组运行，超时杀整个进程树。"""
         cmd = cmd.strip()
@@ -727,30 +797,45 @@ class Toolset:
         timeout = min(max(5, int(timeout or 120)), 600)   # 钳制到 [5, 600] 秒
         guard = self._network_guard(cmd)
         if guard:
-            journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+            journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=cmd[:200], result="refused")
             return guard
-        self._backup_delete_targets(cmd)      # 先备份后删除（文件/整目录，可 --undo）
+        guard = self._backup_delete_targets(cmd)
+        if guard:
+            journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=cmd[:200], result="refused")
+            return guard
         guard = self._guard_redirects(cmd)
         if guard:
-            journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+            journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=cmd[:200], result="refused")
             return guard
         if _INSTALL_CMD.search(cmd) and self.role == "main":
             if not _confirm(f"⚠ 变更依赖，确认执行？[y/N] {cmd}\n> "):
-                journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=cmd[:200], result="refused")
                 self._note_refusal("用户拒绝了依赖变更: " + cmd[:80])
                 return "用户拒绝了该命令，未执行"
         if self._is_dangerous(cmd):
             if self.role == "worker":
-                journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=cmd[:200], result="refused")
                 self._note_refusal("子代理被拦截的危险命令: " + cmd[:80])
                 return "已拦截：子代理无权执行危险命令。请用安全的方式完成任务。"
             if not _confirm(f"⚠ 危险命令，确认执行？[y/N] {cmd}\n> "):
-                journal.log_event(self.name, "cmd", cmd=cmd[:200], result="refused")
+                journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=cmd[:200], result="refused")
                 self._note_refusal("用户拒绝了危险命令: " + cmd[:80])
                 return "用户拒绝了该命令，未执行"
-        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
-                  "encoding": "utf-8", "errors": "replace", "cwd": self.root,
-                  "env": _child_env()}
+        env = dict(_child_env())
+        # Python 子进程直接输出 UTF-8（Windows 默认跟随 locale）；其余程序按
+        # utf-8 → 本地编码兜底解码（见 _decode_output）
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        # stdin=DEVNULL：子进程绝不能继承引擎 stdin——否则 input() 类命令会
+        # 吃掉 GUI 管道里的任务协议行（对齐 Codex StdioPolicy::RedirectForShellTool）
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                  "stdin": subprocess.DEVNULL, "cwd": self.root, "env": env}
         mem_bytes = max(0, config.CMD_MEM_LIMIT_MB) * 1024 * 1024
         job = suspended = None
         if os.name == "nt":
@@ -795,15 +880,31 @@ class Toolset:
             try:
                 out, err = p.communicate(timeout=5)
             except subprocess.TimeoutExpired:
-                out, err = "", ""
+                out, err = b"", b""
+            out, err = self._decode_output(out), self._decode_output(err)
             result = self._truncate(
                 f"exit_code={p.returncode}\n命令超时（>{timeout}s），已终止整个进程树\n"
                 f"{(out or '') + (err or '')}".rstrip())
-            journal.log_event(self.name, "cmd", cmd=cmd[:200],
+            if job is not None:
+                # 超时路径也要关句柄：否则泄漏，且 KILL_ON_JOB_CLOSE 对残留
+                # 子进程的兜底清理被推迟到引擎进程退出
+                try:
+                    _win_kernel32().CloseHandle(job)
+                except Exception:
+                    pass
+            journal.log_event(self.name, "cmd", root=self.root, cmd=cmd[:200],
                               exit_code=p.returncode, result="timeout")
             return result
+        except Exception:
+            if job is not None:
+                try:
+                    _win_kernel32().CloseHandle(job)
+                except Exception:
+                    pass
+            raise
         if p.returncode == 0:
             self.successful_cmds += 1
+        out, err = self._decode_output(out), self._decode_output(err)
         out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
         result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
         if _TEST_RUN_RE.search(cmd):
@@ -825,7 +926,7 @@ class Toolset:
             cmd_event["fake_ok"] = True                 # 过程级失败信号，供 analyze 聚合
         if streak:
             cmd_event["streak"] = streak
-        journal.log_event(self.name, "cmd", **cmd_event)
+        journal.log_event(self.name, "cmd", root=self.root, **cmd_event)
         if job is not None:
             try:
                 _win_kernel32().CloseHandle(job)   # 关闭 Job：残留后台子进程一并清理
@@ -862,6 +963,9 @@ class Toolset:
     def glob_files(self, pattern: str) -> str:
         """按通配符查找文件名，如 *.py、src/**/*.ts。"""
         self.read_keys.add(f"glob:{pattern}")
+        bad = self._check_glob_scope(pattern)
+        if bad:
+            return bad
         matches = sorted(p for p in self.root.glob(pattern)
                          if p.is_file() and self._searchable(p))
         if not matches:
@@ -872,14 +976,19 @@ class Toolset:
 
     def update_plan(self, steps, goal: str = None) -> str:
         """提交**完整**的计划列表（不是增量）。每步含 step 与 status
-        （pending/in_progress/completed）。计划是受保护契约，只有本工具能写。"""
+        （pending/in_progress/completed/blocked）。计划是受保护契约，只有本工具能写。"""
         import plan as PLAN
         try:
             p = PLAN.update(self.root, steps, goal=goal)
         except PLAN.PlanError as e:
             return f"计划被拒绝：{e}"
         self._plan_event(p)
-        return PLAN.render(p)
+        out = PLAN.render(p)
+        blocked = PLAN.blocked_steps(p)
+        if blocked:                       # 显式报告：模型必须看到"需要人工介入"
+            out += "\n⛔ 已标记阻塞：" + "；".join(
+                f"第 {s['id']} 步（{s.get('reason', '')}）" for s in blocked)
+        return out
 
     def _plan_event(self, plan) -> None:
         """通知界面刷新计划卡片（TTY 打印紧凑进度，管道发结构化事件）。"""
@@ -896,36 +1005,57 @@ class Toolset:
 
         何时用：想不起早前讨论/否决过的方案、需要找回原始报错或用户原话时
         （这些细节在上下文压缩后可能已不在当前对话里）。
-        只读 sessions/ 目录、结果脱敏并限量，避免灌满上下文。"""
+        只读 sessions/ 目录、结果脱敏并限量；同一内容在多轮/多角色重复出现时
+        只留一条（用户原话优先），单会话限额——不被一个会话刷屏。"""
         rx = re.compile(query, re.IGNORECASE) if query else None
         if rx is None:
             raise ValueError("query 不能为空（支持正则）")
         base = self.root / config.SESSION_DIR
         if not base.is_dir():
             return "没有历史会话记录"
-        hits, scanned = [], 0
+        limit = max(1, int(limit))
+        per_cap = max(2, limit // 4)      # 单会话限额：会话足够多时不被一个刷屏
         files = sorted(base.glob("session-*.jsonl"),
                        key=lambda p: p.stat().st_mtime, reverse=True)[:30]
+        best = {}                         # text -> (角色优先级, 文件, 行号, 片段)
+        order = []                        # 首次发现的 text 顺序（稳定去重）
+        scanned = 0
         for f in files:
             try:
-                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+                fh = open(f, encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for idx, raw in enumerate(lines, 1):
-                scanned += 1
-                if not rx.search(raw):
-                    continue
-                snippet = self._history_snippet(raw)
-                if snippet:
-                    hits.append(f"[{f.name} 第{idx}条] {snippet}")
-                if len(hits) >= max(1, int(limit)):
-                    break
-            if len(hits) >= max(1, int(limit)):
-                break
-        if not hits:
+            with fh:                      # 逐行流式读：单个会话文件可能很大
+                for idx, raw in enumerate(fh, 1):
+                    raw = raw.rstrip("\n")
+                    scanned += 1
+                    if not rx.search(raw):
+                        continue
+                    snippet = self._history_snippet(raw)
+                    if not snippet:
+                        continue
+                    role = snippet[1:snippet.find("]")] if snippet.startswith("[") else "?"
+                    text = snippet.split("] ", 1)[-1]
+                    rank = {"user": 0, "assistant": 1}.get(role, 2)
+                    if text not in best:
+                        best[text] = (rank, f.name, idx, snippet)
+                        order.append(text)
+                    elif rank < best[text][0]:
+                        best[text] = (rank, f.name, idx, snippet)   # 用户原话优先
+        if not order:
             return f"未找到匹配（已检索 {len(files)} 个会话文件、{scanned} 条记录）"
+        candidates = sorted((best[t] for t in order), key=lambda e: e[0])
+        hits, counts = [], {}
+        for _rank, fname, idx, snippet in candidates:
+            if counts.get(fname, 0) >= per_cap:
+                continue
+            counts[fname] = counts.get(fname, 0) + 1
+            hits.append(f"[{fname} 第{idx}条] {snippet}")
+            if len(hits) >= limit:
+                break
         return ("[历史档案] query=" + query + "\n" + "\n".join(hits)
-                + f"\n（共 {len(files)} 个会话文件；如需更多可调整 query）")
+                + f"\n（共 {len(files)} 个会话文件、{scanned} 条记录；"
+                  f"重复内容已去重、单会话限 {per_cap} 条；如需更多可调整 query）")
 
     @staticmethod
     def _history_snippet(raw: str, width: int = 180) -> str:
@@ -956,6 +1086,9 @@ class Toolset:
     def grep(self, pattern: str, glob: str = "**/*") -> str:
         """用正则搜索文件内容，返回 文件:行号:该行内容。"""
         self.read_keys.add(f"grep:{pattern}")
+        bad = self._check_glob_scope(glob)
+        if bad:
+            return bad
         rx = re.compile(pattern)
         results = []
         for p in sorted(self.root.glob(glob)):

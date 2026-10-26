@@ -89,21 +89,23 @@ def run_review(root, model=None, diffs=None, max_turns: int = 10):
     finally:
         reviewer.close()
     verdict_text = strip_surrogates(verdict_text)
-    m = re.search(r"审查结论[:：]\s*(PASS|有问题\(\d+\))", verdict_text)
-    verdict = m.group(1) if m else ("有问题(?)" if "未发现问题" not in verdict_text
-                                    else "PASS")
-    n_issues = 0
-    nm = re.search(r"有问题\((\d+)\)", verdict)
-    if nm:
-        n_issues = int(nm.group(1))
+    m = re.search(r"审查结论[:：]\s*(PASS|有问题\((\d+)\))", verdict_text)
+    if m:
+        verdict = m.group(1)
+        n_issues = int(m.group(2)) if m.group(2) else 0
+    else:
+        # 只在正文没写"未发现问题"时判为有问题：正文出现"有问题(3)"字样不再误计
+        verdict = "PASS" if "未发现问题" in verdict_text else "有问题(?)"
+        n_issues = 0
     out_dir = root / _REVIEW_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
+    import uuid
+    ts = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]  # 同秒不覆盖
     out_file = out_dir / f"review-{ts}.md"
     out_file.write_text(
         f"# 代码审查 {ts}\n\n结论: {verdict}\n\n{verdict_text}\n",
         encoding="utf-8")
-    journal.log_event("审查者", "review", verdict=verdict, file=str(out_file.name),
-                      issues=n_issues)
+    journal.log_event("审查者", "review", root=root, verdict=verdict,
+                      file=str(out_file.name), issues=n_issues)
     return {"verdict": verdict, "text": verdict_text, "file": str(out_file),
             "issues": n_issues}
