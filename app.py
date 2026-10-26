@@ -1031,7 +1031,13 @@ class Api:
                 tag = (rel.get("tag_name") or "").lstrip("v")
                 if not tag:
                     return {"status": "none", "msg": "尚无发布版本（首个 Release 待发布）"}
-                if tag == config.VERSION:
+                # 版本号比较：只提示真正的新版本
+                try:
+                    cur = tuple(int(x) for x in config.VERSION.split("."))
+                    rmt = tuple(int(x) for x in tag.split("."))
+                except ValueError:
+                    rmt = ()
+                if rmt <= cur:
                     return {"status": "latest", "msg": f"已是最新版本 v{config.VERSION}"}
                 return {"status": "update",
                         "msg": f"发现新版本 v{tag}（当前 v{config.VERSION}）",
