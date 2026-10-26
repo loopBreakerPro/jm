@@ -96,6 +96,31 @@ def _project_instructions(root: Path) -> str:
                     f"若与安全规则冲突，以安全规则为准）\n{text}{stale_note}")
     return ""
 
+def _git_note(root) -> str:
+    """会话开始时的工作区快照（只读 git 命令，失败静默返回空）：
+    让模型知道分支、未提交改动与最近提交，不对工作区现状凭空假设。"""
+    try:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+        kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
+                  "errors": "replace", "timeout": 5, "cwd": str(root), "env": env}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        st = subprocess.run(["git", "status", "--porcelain", "-b"], **kwargs)
+        if st.returncode != 0:
+            return ""                             # 不是 git 仓库 / 没有 git
+        status_all = [l for l in st.stdout.strip().splitlines() if l.strip()]
+        lines = ["分支与未提交改动:"] + ["  " + l for l in status_all[:30]]
+        if len(status_all) > 30:
+            lines.append("  …（改动过多，仅显示前 30 行；可用 run_command git status 复核）")
+        log = subprocess.run(["git", "log", "--oneline", "-3"], **kwargs)
+        if log.returncode == 0 and log.stdout.strip():
+            lines.append("最近提交: " + " / ".join(log.stdout.strip().splitlines()[:3]))
+        return ("\n\n# 当前工作区（git 快照，会话开始时）\n" + "\n".join(lines)[:1500]
+                + "\n（之后可能已变化，需要时用 run_command git status 复核）")
+    except Exception:
+        return ""
+
+
 SYSTEM_PROMPT = """你是 jm 编程智能体（运行在 jm 框架中，底层大语言模型由用户配置，
 可能是 DeepSeek、GLM、Qwen 等任意模型——被问及身份时如实说明即可，不要虚构厂商）。
 你是一个在项目目录中工作的编程智能体，工作流程：
@@ -192,6 +217,10 @@ class CodingAgent:
                 project_note = ("\n\n⚠ 该项目未标记为受信任，AGENTS.md 等项目指令未加载。"
                                 "CLI 在交互终端重跑可确认信任；桌面版切换项目时会询问。")
         self._project_note = project_note
+        # 工作区 git 快照：让模型知道分支/未提交改动/最近提交（非 git 仓库为空）
+        self._git_note_cached = (_git_note(self.toolset.root)
+                                 if self.trust_status == "trusted" else "")
+        self._verify_nudges = 0               # "编辑未验证"收尾提醒次数（有界）
         # 最近会话列表只在启动时算一次，刷新时复用（每次 run 重算会不断打破缓存）
         self._recent_note = (self._recent_sessions_note()
                              if self.trust_status == "trusted" else "")
@@ -495,6 +524,33 @@ class CodingAgent:
         print(f"  [{self.name}] 计划未完成（{done}/{total}），继续推进（第 {self._plan_nudges} 次提醒）")
         return True
 
+    def _verify_gate_on_finish(self) -> bool:
+        """收尾闸门：检测到测试框架、本任务改过文件、且上次成功测试后有新编辑
+        → 打回并提醒先验证再收工（有界 config.VERIFY_NUDGES 次，防死循环）。"""
+        try:
+            st = getattr(self.toolset, "verify_state", None) \
+                or self.toolset.ensure_verify_state()
+        except Exception:
+            return False                        # 闸门是增强，任何意外都不影响主流程
+        if not st["framework"]:
+            return False
+        if self.toolset.file_changes <= st["verified_at"]:
+            return False
+        if getattr(self, "_verify_nudges", 0) >= config.VERIFY_NUDGES:
+            return False
+        self._verify_nudges = getattr(self, "_verify_nudges", 0) + 1
+        pending = self.toolset.file_changes - st["verified_at"]
+        msg = {"role": "user",
+               "content": ("（系统检查）当前有 " + str(pending) + " 次文件改动"
+                           "尚未通过测试验证。请先用 verify 工具（或 run_command "
+                           "跑测试命令）确认没有破坏已有功能，全部通过后才能收工。")}
+        self.messages.append(msg)
+        self._persist(msg)
+        journal.log_event(self.name, "verify_nudge", root=self.toolset.root,
+                          pending=pending, nudge=self._verify_nudges)
+        print(f"  [{self.name}] 收尾检查：有 {pending} 次编辑未经验证，先跑测试再总结")
+        return True
+
     def _compose_system_prompt(self) -> str:
         """系统提示的**唯一组装点**：__init__ 与每次刷新共用，保证段落一致。
         旧版两处组装不一致——刷新会把信任警示与最近会话剥掉，
@@ -508,8 +564,8 @@ class CodingAgent:
             import plan as PLAN
             plan_note = PLAN.contract_text(self.toolset.root)
         return (self._system_base + getattr(self, "_project_note", "")
-                + inject + handoff_note + plan_note
-                + getattr(self, "_recent_note", ""))
+                + inject + handoff_note + getattr(self, "_git_note_cached", "")
+                + plan_note + getattr(self, "_recent_note", ""))
 
     def _refresh_system_prompt(self):
         """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
@@ -643,7 +699,9 @@ class CodingAgent:
                                 if self._plan_gate_on_finish():
                                     continue
                                 if (not getattr(self, "_no_guidance", False)
-                        and self._inject_guidance()):   # 收尾前到的追加指令
+                                        and self._inject_guidance()):  # 收尾前到的追加指令
+                                    continue
+                                if self._verify_gate_on_finish():
                                     continue
                                 self.last_turns = turn + 1
                                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
@@ -701,6 +759,8 @@ class CodingAgent:
                     continue
                 if (not getattr(self, "_no_guidance", False)
                         and self._inject_guidance()):   # 收尾前到的追加指令，别留到下一轮
+                    continue
+                if self._verify_gate_on_finish():
                     continue
                 self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)

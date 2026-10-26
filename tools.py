@@ -29,6 +29,7 @@ import subprocess
 import threading
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 import config
@@ -305,6 +306,10 @@ class Toolset:
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}
         self._py_index_cache = {}    # rel -> {"mtime","symbols","imports"}（ast 符号索引）
+        self._bg_tasks = {}          # task_id -> {"proc","cmd","out"}（后台任务）
+        self._bg_lock = threading.Lock()
+        self._bg_seq = 0
+        self.verify_state = None     # {"framework","verified_at"}（惰性探测，见 verify）
         self._extra_ignores = self._load_gitignore()
 
     def _load_gitignore(self):
@@ -537,7 +542,96 @@ class Toolset:
                              ensure_ascii=False)
         print(config.EDIT_SENTINEL + payload, flush=True)
 
-    def close_services(self): self._bg_jobs = {} if hasattr(self,"_bg_jobs") else None
+    def _cmd_env(self) -> dict:
+        """命令子进程环境：净化 + 强制 Python 子进程输出 UTF-8。"""
+        env = dict(_child_env())
+        # Python 子进程直接输出 UTF-8（Windows 默认跟随 locale）；其余程序按
+        # utf-8 → 本地编码兜底解码（见 _decode_output）
+        env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        return env
+
+    def close_services(self):
+        """引擎收尾：终止所有后台任务（进程树级），不留幽灵进程。"""
+        with self._bg_lock:
+            tasks = list(self._bg_tasks.items())
+            self._bg_tasks.clear()
+        for _tid, rec in tasks:
+            try:
+                if rec["proc"].poll() is None:
+                    _kill_tree(rec["proc"].pid)
+                    rec["proc"].wait(timeout=5)
+            except Exception:
+                pass
+
+    def _start_bg_task(self, cmd: str) -> str:
+        """后台启动（不等待）：输出进环形缓冲由 task_output 查看；
+        引擎退出时 close_services 统一终止，不留幽灵进程。"""
+        with self._bg_lock:
+            self._bg_seq += 1
+            tid = f"t{self._bg_seq}"
+        kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
+                  "stderr": subprocess.STDOUT, "cwd": self.root,
+                  "env": self._cmd_env(), "text": True,
+                  "encoding": "utf-8", "errors": "replace"}
+        if os.name == "nt":
+            kwargs["creationflags"] = (subprocess.CREATE_NEW_PROCESS_GROUP
+                                       | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            proc = subprocess.Popen(cmd, shell=True, **kwargs)
+        except OSError as e:
+            return f"后台任务启动失败: {type(e).__name__}: {e}"
+        with self._bg_lock:
+            self._bg_tasks[tid] = {"proc": proc, "cmd": cmd[:200],
+                                   "out": deque(maxlen=400)}
+        threading.Thread(target=self._pump_bg, args=(tid, proc), daemon=True).start()
+        journal.log_event(self.name, "cmd", root=self.root, cmd=cmd[:200],
+                          result="background", task=tid)
+        return (f"[后台任务 {tid}] 已启动（PID {proc.pid}）：{cmd[:160]}\n"
+                f"用 task_output(task_id=\"{tid}\") 查看输出；引擎退出时会自动终止")
+
+    def _pump_bg(self, tid: str, proc) -> None:
+        rec = self._bg_tasks.get(tid)
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                if rec is not None:
+                    rec["out"].append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+    def task_output(self, task_id: str, stop: bool = False) -> str:
+        """查看后台任务输出（尾部 80 行）；stop=True 终止它（杀整个进程树）。"""
+        tid = str(task_id or "").strip()
+        with self._bg_lock:
+            rec = self._bg_tasks.get(tid)
+        if rec is None:
+            known = ", ".join(sorted(self._bg_tasks)) or "（无）"
+            return f"没有后台任务 {task_id}（现有: {known}）"
+        proc = rec["proc"]
+        if stop:
+            if proc.poll() is None:
+                _kill_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            journal.log_event(self.name, "cmd", root=self.root,
+                              cmd=rec["cmd"], result="stopped", task=tid)
+            return f"[后台任务 {tid}] 已终止: {rec['cmd']}"
+        running = proc.poll() is None
+        body = "\n".join(list(rec["out"])[-80:])
+        status = "运行中" if running else f"已退出（exit_code={proc.returncode}）"
+        out = (f"[后台任务 {tid}] {status}: {rec['cmd']}"
+               + ("\n" + body if body else "\n（暂无输出）"))
+        return self._truncate(out)
 
     def manage_services(self, *a, **kw): return "stub"
 
@@ -822,8 +916,11 @@ class Toolset:
             except (LookupError, UnicodeDecodeError):
                 return data.decode("utf-8", "replace")
 
-    def run_command(self, cmd: str, timeout: int = 120) -> str:
-        """在根目录执行 shell 命令。独立进程组运行，超时杀整个进程树。"""
+    def run_command(self, cmd: str, timeout: int = 120,
+                    background: bool = False) -> str:
+        """在根目录执行 shell 命令。独立进程组运行，超时杀整个进程树；
+        background=True 时不等待（dev server/watch 构建），输出用 task_output
+        查看，引擎退出时自动终止。"""
         cmd = cmd.strip()
         self.cmd_attempts += 1
         timeout = min(max(5, int(timeout or 120)), 600)   # 钳制到 [5, 600] 秒
@@ -859,11 +956,9 @@ class Toolset:
                               cmd=cmd[:200], result="refused")
                 self._note_refusal("用户拒绝了危险命令: " + cmd[:80])
                 return "用户拒绝了该命令，未执行"
-        env = dict(_child_env())
-        # Python 子进程直接输出 UTF-8（Windows 默认跟随 locale）；其余程序按
-        # utf-8 → 本地编码兜底解码（见 _decode_output）
-        env.setdefault("PYTHONUTF8", "1")
-        env.setdefault("PYTHONIOENCODING", "utf-8")
+        if background:                        # 防护检查全部通过后才允许后台启动
+            return self._start_bg_task(cmd)
+        env = self._cmd_env()
         # stdin=DEVNULL：子进程绝不能继承引擎 stdin——否则 input() 类命令会
         # 吃掉 GUI 管道里的任务协议行（对齐 Codex StdioPolicy::RedirectForShellTool）
         kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
@@ -940,6 +1035,10 @@ class Toolset:
         out_full = f"exit_code={p.returncode}\n{(out or '') + (err or '')}".rstrip()
         result = self._truncate(out_full) if out_full else "exit_code=0（无输出）"
         if _TEST_RUN_RE.search(cmd):
+            # 测试通过 = 新的验证点（收尾闸门据此判断"有编辑未验证"）
+            st = self.ensure_verify_state()
+            if st["framework"] and p.returncode == 0:
+                st["verified_at"] = self.file_changes
             result += self._test_run_summary(cmd, result)   # 改动摘要 + reward-hacking 警示
         fake_ok = bool(p.returncode == 0 and _FAKE_OK.search(out_full))
         if fake_ok:
@@ -1128,6 +1227,111 @@ class Toolset:
         rel = "\n".join(str(p.relative_to(self.root)) for p in matches[:200])
         return self._truncate(rel + (f"\n[共 {len(matches)} 个，仅显示前 200 个]"
                                      if len(matches) > 200 else ""))
+
+    # ---------- 验证闭环（verify）与研究子代理 ----------
+
+    _AGENT_TASK_PROMPT = """你是 jm 的研究子代理（只读）：在项目里调研并回答主代理的问题，不写任何文件。
+纪律：用 repo_map/grep/find_symbol/read_file 定位，基于真实代码回答，不凭空假设；
+结论按「结论 → 证据（文件:行号）→ 风险与注意」组织；控制轮数，够用即止。"""
+
+    def agent_task(self, task: str, max_turns: int = 10) -> str:
+        """派一个短命**只读**研究子代理（强模型）调研并返回结论摘要。
+        大范围探索（理清模块关系、找所有调用点）用，避免撑爆主对话上下文；
+        结果经脱敏返回。仅主代理可用（readonly 没有、worker 不注册，防套娃）。"""
+        if self.role != "main":
+            return "已拦截：只有主代理可以派研究子代理。"
+        from agent import CodingAgent            # 懒加载：避免循环导入
+        try:
+            max_turns = min(max(3, int(max_turns or 10)), 30)
+        except (TypeError, ValueError):
+            max_turns = 10
+        sub = CodingAgent(
+            system_prompt=self._AGENT_TASK_PROMPT,
+            toolset=Toolset(self.root, "readonly", name=f"研究子代理[{self.name}]"),
+            model=config.PLANNER_MODEL,
+            name=f"研究子代理[{self.name}]")
+        try:
+            result = sub.run(task, max_turns=max_turns)
+        finally:
+            sub.close()
+        journal.log_event(self.name, "agent_task", root=self.root,
+                          task=task[:200], turns=int(getattr(sub, "last_turns", 0) or 0))
+        return redact(result or "（研究子代理未给出结论——可能达到轮数上限，"
+                                "可拆小问题重试或直接自己查）")
+
+    def ensure_verify_state(self) -> dict:
+        """惰性探测测试框架（结果缓存）。verify_state：
+        framework = pytest/npm/""；verified_at = 上次成功测试运行时的 file_changes
+        （大于它的 file_changes = 存在未验证编辑）。"""
+        st = getattr(self, "verify_state", None)
+        if st is None:
+            st = {"framework": self._detect_test_framework(), "verified_at": 0}
+            self.verify_state = st
+        return st
+
+    def _detect_test_framework(self) -> str:
+        if any((self.root / f).exists() for f in
+               ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")) \
+                or (self.root / "tests").is_dir() or (self.root / "test").is_dir():
+            return "pytest"
+        if (self.root / "package.json").is_file():
+            return "npm"
+        return ""
+
+    def _affected_tests(self) -> list:
+        """改动模块 → 测试文件的粗映射：测试文件文本中引用了改动模块名/路径。
+        映射为空返回 []（verify 退回全量）。"""
+        changed = sorted(self.changed_paths)
+        if not changed:
+            return []
+        needles = set()
+        for rel in changed:
+            base = rel.rsplit(".", 1)[0]
+            needles.add(Path(rel).stem)
+            needles.add(base)
+            needles.add(base.replace("/", "."))
+        candidates = []
+        for p, rel in self._iter_files():
+            if p.suffix == ".py" and _TEST_FILE.search(rel):
+                candidates.append(p)
+                if len(candidates) >= 60:
+                    break
+        out = []
+        for p in candidates:
+            try:
+                if p.stat().st_size > self._SYM_FILE_CAP:
+                    continue
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(s in text for s in needles):
+                out.append(p)
+        return out[:20]
+
+    def verify(self, paths=None) -> str:
+        """运行受当前改动影响的测试并返回输出。映射规则：测试文件文本里引用了
+        改动模块名/路径；映射为空跑全量。测试通过会推进"验证点"——
+        收尾闸门据此判断是否存在未验证的编辑。"""
+        st = self.ensure_verify_state()
+        if not st["framework"]:
+            return ("未检测到测试框架（pytest/npm）。有测试就建 tests/ 目录或 "
+                    "pytest.ini，或直接用 run_command 跑你的测试命令。")
+        targets = []
+        if isinstance(paths, str):
+            paths = [paths]
+        for rel in paths or []:
+            targets.append(self._safe_path(str(rel)))
+        if not targets and st["framework"] == "pytest":
+            targets = self._affected_tests()
+        if st["framework"] == "npm":
+            cmd = "npm test"
+        elif targets:
+            quoted = " ".join(f'"{t.relative_to(self.root).as_posix()}"' for t in targets)
+            cmd = f"python -m pytest {quoted} -q"
+        else:
+            cmd = "python -m pytest -q"
+        # 走 run_command：防护/日志/超时/测试运行摘要/验证点更新全部复用
+        return f"[verify] {cmd}\n" + self.run_command(cmd)
 
     def update_plan(self, steps, goal: str = None) -> str:
         """提交**完整**的计划列表（不是增量）。每步含 step 与 status
@@ -1442,9 +1646,33 @@ class Toolset:
                 self.edit_file),
             "run_command": (
                 "在根目录执行 shell 命令（跑测试/编译/查看目录）。注意：网络、依赖"
-                "安装和危险命令受策略管控；不要用它代替文件工具读写文件",
-                {"cmd": {"type": "string"}, "timeout": {"type": "integer"}},
+                "安装和危险命令受策略管控；不要用它代替文件工具读写文件。"
+                "长驻进程（dev server/watch 构建）用 background=true 启动，"
+                "配 task_output 查看输出",
+                {"cmd": {"type": "string"}, "timeout": {"type": "integer"},
+                 "background": {"type": "boolean"}},
                 self.run_command),
+            "verify": (
+                "运行受当前改动影响的测试并返回输出（自动把改动的模块映射到引用它的"
+                "测试文件；映射不到就跑全量）。何时用：一批编辑完成后、给出总结前"
+                "（有未验证编辑时引擎会在收尾时提醒）；何时不用：纯只读分析任务",
+                {"paths": {"type": "array",
+                           "description": "可选：显式指定要跑的测试文件/目录（相对路径）",
+                           "items": {"type": "string"}}},
+                self.verify),
+            "task_output": (
+                "查看/终止后台任务（run_command 的 background=true 启动）。"
+                "何时用：dev server、watch 构建、长测试启动后查看输出或需要停止时；"
+                "引擎退出时后台任务会被自动终止",
+                {"task_id": {"type": "string"}, "stop": {"type": "boolean"}},
+                self.task_output),
+            "agent_task": (
+                "派一个短命只读研究子代理（强模型）调研并返回结论摘要，不写文件、"
+                "不污染主对话。何时用：大范围调研（理清模块关系/找所有调用点/评估"
+                "改动影响面）这类会消耗大量上下文的探索；何时不用：明确知道要看"
+                "哪个文件（直接 read_file）",
+                {"task": {"type": "string"}, "max_turns": {"type": "integer"}},
+                self.agent_task),
             "glob_files": (
                 "按通配符查找文件名。何时用：知道文件名特征（如 *_test.py）；"
                 "何时不用：按内容找用 grep",
@@ -1486,10 +1714,15 @@ class Toolset:
                 {"query": {"type": "string"}, "limit": {"type": "integer"}},
                 self.search_history),
         }
-        # readonly（含计划模式）：只读工具 + update_plan（计划文件是状态不是代码）
-        names = (["read_file", "glob_files", "grep", "repo_map", "find_symbol",
-                  "web_fetch", "update_plan"]
-                 if self.role == "readonly" else list(all_tools))
+        # readonly（含计划模式）：只读工具 + update_plan（计划文件是状态不是代码）；
+        # worker 不带 agent_task（防止子代理套子代理层层放大）
+        if self.role == "readonly":
+            names = ["read_file", "glob_files", "grep", "repo_map", "find_symbol",
+                     "web_fetch", "update_plan"]
+        elif self.role == "worker":
+            names = [n for n in all_tools if n != "agent_task"]
+        else:
+            names = list(all_tools)
         registry = {n: all_tools[n] for n in names}
         schemas = [{
             "type": "function",
@@ -1508,8 +1741,9 @@ class Toolset:
 
 
 # schema 中有默认值的可选参数（不必出现在 required 里）
-_OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob",
-                    "old_string", "new_string", "edits", "max_chars"}
+_OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob", "background", "stop",
+                    "old_string", "new_string", "edits", "max_chars", "paths",
+                    "max_turns"}
 
 # 同文件写入串行化（对齐 pi.dev file-mutation-queue：同文件排队，不同文件并行）
 _file_locks: dict = {}

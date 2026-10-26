@@ -5,6 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+if [ "${SKIP_TESTS:-0}" != "1" ]; then
+  echo "== 0/3 测试（发版门禁，SKIP_TESTS=1 可跳过）=="
+  python -m pytest -q || { echo "✗ 测试未通过，中止构建"; exit 1; }
+fi
+
 echo "== 1/3 关闭运行中的 jm.exe =="
 taskkill //F //IM jm.exe 2>/dev/null || true
 sleep 2

@@ -34,6 +34,9 @@ THINK_SENTINEL = "@@PI-THINK@@"
 # 执行模式下"计划未完成"最多强推几次（有界，防死循环）
 PLAN_ENFORCE_NUDGES = int(os.environ.get("PLAN_ENFORCE_NUDGES", "3"))
 
+# 收尾闸门："编辑未通过测试验证"最多强推几次先跑测试（有界，防死循环）
+VERIFY_NUDGES = int(os.environ.get("VERIFY_NUDGES", "2"))
+
 # 用户钩子（hooks.json）与权限规则（permissions.json），均放 jm 安装目录；
 # 文件不存在时零开销。设 0 关闭对应层（内建防护不受影响）
 HOOKS_ENABLE = os.environ.get("HOOKS_ENABLE", "1") != "0"
