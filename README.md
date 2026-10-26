@@ -479,3 +479,7 @@ diff 逐块接受/拒绝的交互 UI、repo map/测试结果缓存、
 
 - **diff 审查**：每次修改生成 diff，让用户确认后再落盘；
 - **会话持久化**：把 `messages` 存成 JSON，支持断点续聊。
+
+## 开源协议
+
+MIT License — 详见 [LICENSE](LICENSE)。欢迎提 Issue、PR，或直接 Fork 自己改。有任何问题可以在 GitHub Issues 提出。
