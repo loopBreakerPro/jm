@@ -1534,9 +1534,15 @@ function handleLine(l){
     cpy.onclick = function(e){
       e.preventDefault();
       e.stopPropagation();
-      navigator.clipboard.writeText((ev.full || '') + String.fromCharCode(10)).then(function(){
-        cpy.textContent = ' ✓已复制'; setTimeout(function(){ cpy.textContent = ' 复制'; }, 1200);
-      });
+      var text = (ev.full || '') + String.fromCharCode(10);
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); cpy.textContent = ' ✓已复制'; }
+      catch(_) { cpy.textContent = ' 复制失败'; }
+      document.body.removeChild(ta);
+      setTimeout(function(){ cpy.textContent = ' 复制'; }, 1200);
     };
     sum.appendChild(cpy);
     det.appendChild(sum);
@@ -2164,12 +2170,11 @@ async function showChanges(){
     renderDiffLines(pre, diffText);
     pre.title = '点击复制 diff';
     pre.onclick = function(){
-      navigator.clipboard.writeText(
-        'diff ' + e.path + String.fromCharCode(10) + diffText
-      ).then(function(){
+      copyText('diff ' + e.path + String.fromCharCode(10) + diffText);
+      (function(){
         pre.title = '已复制';
         setTimeout(function(){ pre.title = '点击复制 diff'; }, 1500);
-      });
+      })();
     };
     box.appendChild(d);
   }
@@ -2318,12 +2323,19 @@ async function checkUpdate(silent){
   }
 }
 let VERSION = '';
+
+function copyText(text){
+  var ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); return true; } catch(_) { return false; }
+  finally { document.body.removeChild(ta); }
+}
+
 function copyLog(){
   const text = log.innerText;
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(text).then(
-      function(){ add(['[已复制输出到剪贴板]']); },
-      function(){ fallbackCopy(text); });
+  if(copyText(text)){ add(['[已复制输出到剪贴板]']); }
+    else { fallbackCopy(text); }
   } else { fallbackCopy(text); }
 }
 function fallbackCopy(text){
@@ -2344,8 +2356,9 @@ log.addEventListener('keydown', function(e){
 function stopAll(){
   pywebview.api.stop().then(function(){
     awaiting = false;
-    activityStop(); hideThink(); setStatus(false);   // 进程没了就必须立刻复位
+    activityStop(); hideThink(); setStatus(false);
     document.getElementById('approve').style.display = 'none';
+    document.getElementById('planbox').style.display = 'none';
     add(['[已停止当前引擎进程树]']);
     tick();
   });
