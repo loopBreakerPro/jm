@@ -115,9 +115,13 @@ def run_before_tool_call(agent_name: str, tool: str, args_str: str, timeout: int
                           "tool": tool, "args": args_str})
     for cmd in cmds:
         try:
+            # 强制 UTF-8：钩子脚本在 cp1252 等非 UTF-8 locale 的机器上
+            # print 中文会 UnicodeEncodeError → 退出码非 0 → 被 fail-closed 误拦
             r_kwargs = {"shell": True, "input": payload, "capture_output": True,
                         "text": True, "encoding": "utf-8", "errors": "replace",
-                        "timeout": timeout, "env": _child_env()}
+                        "timeout": timeout,
+                        "env": {**_child_env(), "PYTHONUTF8": "1",
+                                "PYTHONIOENCODING": "utf-8"}}
             if sys.platform == "win32":
                 r_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             r = subprocess.run(cmd, **r_kwargs)

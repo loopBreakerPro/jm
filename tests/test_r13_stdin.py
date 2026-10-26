@@ -20,8 +20,10 @@ def _run_child(code, env_extra=None):
 
 def test_piped_utf8_stdin_decoded_correctly():
     """修复前：子进程 stdin 用 GBK 解码 UTF-8 字节 → 乱码 + \\udc80。"""
-    # 不修复：读出乱码
-    r = _run_child("import sys; print(repr(sys.stdin.readline()))")
+    # 不修复：读出乱码（显式 GBK + surrogateescape：精确复刻 locale-GBK 时代
+    # 的坏行为——\udc80 乱码；CI 是 cp1252，靠系统 locale 的话长得不一样）
+    r = _run_child("import sys; print(repr(sys.stdin.readline()))",
+                   env_extra={"PYTHONIOENCODING": "gbk:surrogateescape"})
     assert r.returncode == 0
     out = r.stdout.decode("utf-8", "replace")
     assert "\\udc80" in out or "浣犳" in out            # 确认坏行为存在

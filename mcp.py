@@ -28,10 +28,13 @@ class McpClient:
     def __init__(self, name, argv, timeout=REQUEST_TIMEOUT):
         self.name = name
         self.timeout = timeout
-        # 与 run_command 同规则：净化环境（密钥类变量默认不透传，ENV_ALLOW 豁免）
+        # 与 run_command 同规则：净化环境（密钥类变量默认不透传，ENV_ALLOW 豁免）；
+        # 并强制 UTF-8——服务器子进程在 cp1252 等 locale 下 print 中文会炸
         kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
                   "stderr": subprocess.PIPE, "text": True, "encoding": "utf-8",
-                  "errors": "replace", "env": _child_env()}
+                  "errors": "replace",
+                  "env": {**_child_env(), "PYTHONUTF8": "1",
+                          "PYTHONIOENCODING": "utf-8"}}
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         self.proc = subprocess.Popen(argv, **kwargs)
