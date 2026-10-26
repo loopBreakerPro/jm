@@ -132,3 +132,23 @@ def test_get_plan_exposes_blocked(tmp_path):
     assert r["blocked"] is True
     assert r["blocked_steps"][0]["reason"] == "缺权限"
     assert "需要人工介入" in r["text"] or "阻塞" in r["text"]
+
+
+def test_plan_card_dismissible():
+    """计划卡片可关闭且不再弹回：签名含 updated+进度，内容变化才会重新显示。"""
+    import app as A
+    assert "dismissedPlanSig" in A.HTML
+    assert "planSig" in A.HTML
+    assert "plan-close" in A.HTML
+    # 关闭条件：引擎停止 / 已全部完成 / 同一版本已关闭
+    assert "!isRunning || r.complete || planSig(r) === dismissedPlanSig" in A.HTML
+
+
+def test_model_quick_switch_menu():
+    """点模型名弹快速切换菜单（列出提供商 + 换当前厂商模型），不再强制进设置弹窗。"""
+    import app as A
+    assert 'onclick="toggleModelMenu()"' in A.HTML
+    assert 'id="modelMenu"' in A.HTML
+    assert "pickActiveProviderModel" in A.HTML          # 拉取 /models 直接换模型
+    assert "set_active_provider" in A.HTML              # 一键切换提供商
+    assert "管理提供商（增删改）" in A.HTML              # 设置入口保留在菜单底部

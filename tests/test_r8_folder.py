@@ -21,8 +21,9 @@ def test_config_loads_install_dir_env_from_any_cwd(tmp_path):
         assert r.stdout.strip() == "KEY_LOADED"
 
 
-def test_cd_flag_switches_project_folder(tmp_path):
+def test_cd_flag_switches_project_folder(tmp_path, monkeypatch):
     """python agent.py -C <dir> --undo 在目标文件夹里执行撤销。"""
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     from tools import Toolset
     ws = Toolset(tmp_path, "main", name="m")
     ws.write_file("a.txt", "v1\n")

@@ -23,6 +23,7 @@ def test_abort_writes_handoff_and_summary(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     config.SESSION_AUTOSAVE = False
     trust.set_trust(tmp_path, True)
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     a = CodingAgent(toolset=Toolset(tmp_path, "main", name="m"))
     a.close()
     a.toolset.write_file("x.py", "V = 1\n")

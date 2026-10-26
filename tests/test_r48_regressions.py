@@ -13,7 +13,8 @@ from tools import Toolset
 
 # ===== ① edit_file 大负载 =====
 
-def test_edit_file_large_payload(tmp_path):
+def test_edit_file_large_payload(tmp_path, monkeypatch):
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     ws = Toolset(tmp_path, "main", name="m")
     ws.write_file("big.py", "MARKER = 1\n")
     big = "DATA = '''\n" + ("中文\"引号'转义\n" * 9000) + "'''\n"   # ~8 万字符
@@ -23,8 +24,9 @@ def test_edit_file_large_payload(tmp_path):
     assert (tmp_path / "big.py").stat().st_size > 60_000
 
 
-def test_edit_file_large_missing_old_reports_cleanly(tmp_path):
+def test_edit_file_large_missing_old_reports_cleanly(tmp_path, monkeypatch):
     """大负载但匹配不到 → 明确报错（不崩、不半改）。"""
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)
     ws = Toolset(tmp_path, "main", name="m")
     ws.write_file("a.py", "X = 1\n")
     with pytest.raises(ValueError, match="未在文件中找到"):

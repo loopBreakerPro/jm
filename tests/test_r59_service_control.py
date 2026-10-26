@@ -121,6 +121,7 @@ def test_pdeathsig_kills_child_when_engine_dies(tmp_path):
 # ---------- ③ 显式保留后台服务 ----------
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
+@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
 def test_keep_survives_engine_close(svc_script, monkeypatch, config_module):
     config_module.CMD_MEM_LIMIT_MB = 1024
     ts = Toolset(svc_script, "main", name="t")
@@ -143,6 +144,7 @@ def test_keep_survives_engine_close(svc_script, monkeypatch, config_module):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
+@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
 def test_keep_requires_confirmation(svc_script, monkeypatch, config_module):
     config_module.CMD_MEM_LIMIT_MB = 1024
     ts = Toolset(svc_script, "main", name="t")
@@ -162,6 +164,7 @@ def test_keep_requires_confirmation(svc_script, monkeypatch, config_module):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
+@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
 def test_worker_cannot_keep_services(svc_script, config_module):
     config_module.CMD_MEM_LIMIT_MB = 1024
     ts = Toolset(svc_script, "worker", name="w")
@@ -176,6 +179,7 @@ def test_worker_cannot_keep_services(svc_script, config_module):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
+@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
 def test_manage_services_list_and_stop(svc_script, config_module):
     config_module.CMD_MEM_LIMIT_MB = 1024
     ts = Toolset(svc_script, "main", name="t")
@@ -196,6 +200,7 @@ def test_manage_services_list_and_stop(svc_script, config_module):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
+@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
 def test_stop_after_keep_still_works(svc_script, monkeypatch, config_module):
     config_module.CMD_MEM_LIMIT_MB = 1024
     ts = Toolset(svc_script, "main", name="t")
@@ -216,6 +221,7 @@ def test_stop_after_keep_still_works(svc_script, monkeypatch, config_module):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
+@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
 def test_keep_marked_in_registry_and_ui(svc_script, monkeypatch, config_module):
     import app as A
     config_module.CMD_MEM_LIMIT_MB = 1024

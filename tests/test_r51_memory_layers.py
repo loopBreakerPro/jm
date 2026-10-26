@@ -79,6 +79,7 @@ def test_engine_writes_handoff_on_task_end(tmp_path, monkeypatch, config_module)
     config_module.SESSION_DIR = "sessions"
     from types import SimpleNamespace
     trust.set_trust(tmp_path, True)
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     a = CodingAgent(toolset=Toolset(tmp_path, "main", name="m"))
     a.close()
     a.toolset.write_file("src/a.py", "V = 1\n")

@@ -118,6 +118,7 @@ def test_summary_only_after_test_commands(tmp_path):
 
 def test_run_changes_panel(tmp_path, monkeypatch, config_module):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     config_module.LOG_DIR = str(tmp_path / "logs")
     ws = Toolset(tmp_path, "main", name="m")
     ws.write_file("a.txt", "old\n")

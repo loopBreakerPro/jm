@@ -37,7 +37,8 @@ def test_session_version_and_corrupt(config_module, tmp_path):
         session.load_session(bad)
 
 
-def test_snapshot_undo(tmp_path, config_module):
+def test_snapshot_undo(tmp_path, monkeypatch, config_module):
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     from tools import Toolset
     ws = Toolset(tmp_path, "main", name="m")
     ws.write_file("a.txt", "v1\n")
@@ -54,8 +55,9 @@ def test_snapshot_undo(tmp_path, config_module):
     assert snapshot.restore(tmp_path, 1) == ["没有可撤销的快照"]
 
 
-def test_snapshot_preserves_bytes(tmp_path):
+def test_snapshot_preserves_bytes(tmp_path, monkeypatch):
     """快照保存原始字节：CRLF/BOM 的文件撤销后原样恢复。"""
+    monkeypatch.setattr("tools._confirm", lambda prompt: True)   # main 角色 diff 确认
     raw = b"\xef\xbb\xbf" + "x=1\r\n".encode()
     (tmp_path / "s.txt").write_bytes(raw)
     from tools import Toolset

@@ -34,7 +34,24 @@ def test_switch_returns_history(tmp_path, monkeypatch):
     assert api.active == k2
     r = api.switch_session(k1)                        # 切回
     assert r["ok"] and any("第一轮回答" in l for l in r["lines"])
-    assert ap.cursor == len(ap.lines)                 # 渲染后游标同步
+    assert ap.cursor == ap.total   # 渲染后游标同步（游标按累计行数计，环形覆盖后仍正确）
+
+
+def test_load_session_housekeeping_hidden(tmp_path):
+    """载入/恢复会话的引擎家务行（fork 提示、会话路径、启动横幅）不进 GUI 聊天流；
+    会话路径仍要被 _note_line 捕获（重启自动续跑依赖它）。"""
+    from types import SimpleNamespace
+    ap = AgentProcess("agent", tmp_path)
+    ap.proc = SimpleNamespace(stdout=iter([
+        "已恢复会话（fork 自 X），继续对话。",
+        "本会话记录: sessions/session-a.jsonl",
+        "编程智能体已启动（模型: m），输入任务开始，exit 退出。",
+        "",
+        "[助手] 你好",
+    ]))
+    ap._pump()
+    assert ap.session_file == "sessions/session-a.jsonl"
+    assert list(ap.lines) == ["[助手] 你好", "(引擎已退出)"]
 
 
 def test_load_session_transcript_full(tmp_path, monkeypatch):
