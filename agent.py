@@ -35,7 +35,7 @@ import session
 import snapshot
 import subprocess
 import trust as project_trust
-from compact import estimate_size, maybe_compact
+from compact import estimate_size, estimate_tokens, maybe_compact
 from redact import redact, strip_surrogates
 from tools import Toolset
 
@@ -103,6 +103,8 @@ SYSTEM_PROMPT = """你是 jm 编程智能体（运行在 jm 框架中，底层�
 2. 小步修改：修改已有代码优先用 edit_file（精确替换），只有新文件才用 write_file；
 3. 必须验证：改完用 run_command 运行测试或编译；失败就读报错、修复、再验证，直到通过；
 4. 全部完成后，用中文总结：改了哪些文件、验证结果。
+   总结开头先写 ≤300 字的结论（做了什么、关键决策及原因、未完成或风险），
+   引擎会自动把它摘录进 `.jm/handoff-notes.md` 供下次续跑。
 
 检索优先级：报错涉及的文件 → 它的调用方/被调方 → 同目录的约定文件 → 相关测试。
 工程纪律：
@@ -113,6 +115,9 @@ SYSTEM_PROMPT = """你是 jm 编程智能体（运行在 jm 框架中，底层�
 - 记忆纪律：做出重要决策（尤其是放弃某个方案）时，把「方案 + 否决原因」写进
   `.jm/handoff-notes.md`；想不起早前结论或原始报错时，用 search_history 工具
   检索历史档案，不要凭猜测重来；
+- 后台服务纪律：命令启动的后台进程由引擎统一管理、退出时清理；用户明确要求
+  某个服务在本次会话结束后继续运行时，才用 manage_services 的 keep 放行
+  （会二次确认，保留后需用户自行停止）；
 - 写代码前确认实际依赖与版本（读 requirements/pyproject/package.json/lock 文件），
   不凭记忆猜 API；不熟悉的框架先读它的源码或类型定义；
 - 区分环境错误（依赖缺失、端口占用、权限问题）和代码错误：环境错误说明情况并
@@ -168,7 +173,8 @@ class CodingAgent:
                 stream.reconfigure(errors="replace")
             except Exception:
                 pass
-        self.client = OpenAI(api_key=config.API_KEY, base_url=config.BASE_URL)
+        self.client = OpenAI(api_key=config.API_KEY, base_url=config.BASE_URL,
+                             timeout=config.API_TIMEOUT, max_retries=0)
         self.toolset = toolset or Toolset(Path.cwd(), "main", name="main")
         self.registry, self.schemas = self.toolset.build()
         self.name = name
@@ -196,11 +202,15 @@ class CodingAgent:
         self._run_id = None         # 每次 run() 生成，贯穿该任务全部日志事件（Trace ID）
         self.last_turns = 0         # 上次任务实际轮数（评测轨迹数据）
         self._ptl_retried = False   # "上下文超限"自愈每任务只重试一次
+        self._last_prompt_tokens = None  # 跨任务保留的实测 prompt_tokens（压缩水位）
+        self._last_prompt_at = 0    # 该实测对应的消息边界（用于估算其后新增内容）
+        self._prompt_at = 0         # 本次 API 调用前的消息边界
         self._task_text = ""        # 当前任务原文（交接笔记的"目标"）
         self._handoff_extra = ""    # 模型补充的失败原因/下一步（可选文件回读）
         self._plan_active = False   # 执行模式：已批准计划作为契约
         self._plan_nudges = 0       # "计划未完成"强推次数（有界）
         self._plan_signature = ""   # 上次注入的计划状态（未变则不重复注入）
+        self._plan_blocked = False  # 计划被模型标记 blocked → 立即停、交给人
         if config.RETENTION_DAYS > 0:
             try:
                 import journal as _j
@@ -249,12 +259,16 @@ class CodingAgent:
                                         "required": schema.get("required") or []}}})
 
     def close(self):
-        """结束时清理 MCP 子进程。"""
+        """结束时清理 MCP 子进程与本次会话启动的后台服务（防遗留幽灵进程）。"""
         for c in getattr(self, "_mcp_clients", []):
             try:
                 c.close()
             except Exception:
                 pass
+        try:
+            self.toolset.close_services()
+        except Exception:
+            pass
 
     @staticmethod
     def _historical_changed_paths(messages):
@@ -316,6 +330,7 @@ class CodingAgent:
         终端直接打印），返回与非流式形态一致（choices[0].message / usage）。"""
         self._emit_status("thinking")
         delay, last = 1.0, None
+        timeout_failures = 0
         for attempt in range(config.API_RETRIES):
             try:
                 if not config.STREAM:
@@ -329,6 +344,11 @@ class CodingAgent:
                     stream_options={"include_usage": True},
                 ))
             except _RETRYABLE as e:
+                # 超时不无限重试：半开连接每轮等满 API_TIMEOUT，5 次就是十分钟
+                if isinstance(e, openai.APITimeoutError):
+                    timeout_failures += 1
+                    if timeout_failures >= 2:
+                        raise
                 last = e
                 if attempt < config.API_RETRIES - 1:
                     print(f"  [{self.name}] API 调用失败（{type(e).__name__}），"
@@ -397,19 +417,34 @@ class CodingAgent:
         self._refresh_system_prompt()
         return True
 
-    def _plan_gate_before_turn(self) -> None:
-        """每轮顶部：计划未完成时注入一行状态（签名不变则不重复，省 token）。"""
+    def _plan_gate_before_turn(self) -> bool:
+        """每轮顶部：计划未完成时注入一行状态（签名不变则不重复，省 token）。
+
+        返回 True = 计划里有 blocked 步骤，引擎必须立即停止（不再消耗 API）。"""
         if not self._plan_active:
-            return
+            return False
         import plan as PLAN
         p = PLAN.load(self.toolset.root)
-        if not p or PLAN.is_complete(p):
-            return
+        if not p:
+            return False
+        blocked = PLAN.blocked_steps(p)
+        if blocked:
+            sig = "blocked:" + ",".join(str(s.get("id")) for s in blocked)
+            if sig != self._plan_signature:
+                self._plan_signature = sig
+                journal.log_event(self.name, "plan_blocked",
+                                  step=blocked[0].get("id"),
+                                  reason=blocked[0].get("reason", ""),
+                                  run_id=self._run_id)
+            self._plan_blocked = True
+            return True
+        if PLAN.is_complete(p):
+            return False
         cur = PLAN.current_step(p)
         done, total = PLAN.progress(p)
         sig = f"{done}/{total}:{cur['id'] if cur else '-'}"
         if sig == self._plan_signature:
-            return
+            return False
         self._plan_signature = sig
         msg = {"role": "user",
                "content": "（计划状态）进度 " + f"{done}/{total}" +
@@ -417,6 +452,7 @@ class CodingAgent:
                           "。请推进该步骤，不要提前收工。"}
         self.messages.append(msg)
         self._persist(msg)
+        return False
 
     def _plan_gate_on_finish(self) -> bool:
         """模型想收工时：计划未完成则强推继续（有界）。返回 True=继续跑。"""
@@ -424,7 +460,11 @@ class CodingAgent:
             return False
         import plan as PLAN
         p = PLAN.load(self.toolset.root)
-        if not p or PLAN.is_complete(p) or self._plan_nudges >= config.PLAN_ENFORCE_NUDGES:
+        if not p:
+            return False
+        if PLAN.has_blocked(p):        # 阻塞是给人看的信号：允许模型收尾说明情况
+            return False
+        if PLAN.is_complete(p) or self._plan_nudges >= config.PLAN_ENFORCE_NUDGES:
             return False
         self._plan_nudges += 1
         cur = PLAN.current_step(p)
@@ -488,6 +528,7 @@ class CodingAgent:
         task = strip_surrogates(task)   # 输入兜底消毒：坏字符不进历史、不发往 API
         self._task_text = task
         self._handoff_extra = self._read_extra_notes()
+        self._plan_blocked = False      # 每次任务重新判定，避免上一轮的阻塞标志残留
         imgs, notes = self._sanitize_images(images or [])
         if notes:
             task = task + "\n\n[系统注：" + "；".join(notes) + "]"
@@ -502,7 +543,9 @@ class CodingAgent:
         t0 = time.monotonic()
         tokens_in = tokens_out = stale_rounds = 0
         stop_reason = None
-        last_prompt_tokens = None       # 上轮 API 实测的 prompt_tokens，压缩触发依据
+        # 跨任务保留实测值：新任务首轮不再退回固定字符水位（曾导致 128k 窗口
+        # 下 4 万字符就误压缩）。值 = 上次实测 + 其后新增消息的估算。
+        last_prompt_tokens = getattr(self, "_last_prompt_tokens", None)
         growth_samples = []             # 近几轮 prompt_tokens 单轮增量，压缩留白依据
         turn = 0
         for turn in range(max_turns):
@@ -512,37 +555,33 @@ class CodingAgent:
             if reason:
                 stop_reason = reason
                 break
+            measured_now = self._context_tokens(last_prompt_tokens)
             # 压缩前先写一份规则交接草稿：此刻细节尚在，兜底保住"目标/已改动/被拒绝"
-            if last_prompt_tokens and (last_prompt_tokens
-                                       > config.CONTEXT_TOKENS * 0.75):
+            if measured_now and measured_now > config.CONTEXT_TOKENS * 0.75:
                 self._write_handoff(task)
-            self._plan_gate_before_turn()      # 计划未完成时注入进度（去重）
+            gate_blocked = self._plan_gate_before_turn()
+            if gate_blocked and turn > 0:      # 轮内发现阻塞 → 立即停、交给人
+                stop_reason = "plan_blocked"
+                break
+            if gate_blocked:                   # 新一轮用户指令：放行一轮让它解除阻塞
+                import plan as PLAN
+                b = (PLAN.blocked_steps(PLAN.load(self.toolset.root)) or [{}])[0]
+                print(f"  [{self.name}] 计划仍处于阻塞状态（第 {b.get('id', '?')} 步："
+                      f"{b.get('reason', '')}）；本次先处理你的指令，"
+                      f"可用 update_plan 解除阻塞")
             # 用户在执行过程中追加的指令：注入当前对话（明确要求"调整而非重开"）
-            try:
-                import stdin_broker
-                if stdin_broker.active():
-                    for g in stdin_broker.get().drain_guidance():
-                        if not g.strip():
-                            continue
-                        msg = {"role": "user",
-                               "content": ("（用户在执行过程中的追加指令，针对当前任务："
-                                           "请据此调整当前工作，不要重开任务）"
-                                           + chr(10) + g[:2000])}
-                        self.messages.append(msg)
-                        self._persist(msg)
-                        journal.log_event(self.name, "guidance", text=g[:200])
-                        print(f"  [{self.name}] 收到追加指令: {g[:80]}")
-            except Exception:
-                pass
+            self._inject_guidance()
             # 上一轮工具组已闭合、本次模型调用之前，做一次压缩检查
-            # （实测 token + 实测增长率优先，无数据时退回字符水位预热）
+            # （实测 token + 新增内容估算优先；无实测时压缩层做 CJK 感知估算）
             self.messages, _ = maybe_compact(
                 self.messages, name=self.name,
-                measured_tokens=last_prompt_tokens,
+                measured_tokens=self._context_tokens(last_prompt_tokens),
                 growth=max(growth_samples) if growth_samples else None)
             progress_snap = (self.toolset.file_changes, self.toolset.successful_cmds,
                              self.toolset.write_attempts, self.toolset.cmd_attempts,
                              len(self.toolset.read_keys))
+            self._prompt_at = len(self.messages)   # 实测 prompt 的边界（估算尾部用）
+            t_chat = time.monotonic()
             try:
                 resp = self._chat()
             except Exception as e:
@@ -555,6 +594,8 @@ class CodingAgent:
                     if st and st["folded_groups"]:
                         print(f"  [{self.name}] 上下文超限自愈：强制压缩 "
                               f"{st['folded_groups']} 个工具组，重试本次调用")
+                        self._prompt_at = len(self.messages)
+                        t_retry = time.monotonic()
                         try:
                             resp = self._chat()
                         except Exception as e2:
@@ -564,17 +605,25 @@ class CodingAgent:
                             if usage:
                                 prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
                                 last_prompt_tokens = prompt_tokens or None
+                                self._last_prompt_tokens = last_prompt_tokens
+                                self._last_prompt_at = self._prompt_at
                                 tokens_in += prompt_tokens
                                 tokens_out += getattr(usage, "completion_tokens", 0) or 0
                             msg = resp.choices[0].message
+                            self._log_turn(int((time.monotonic() - t_retry) * 1000),
+                                           usage, len(msg.tool_calls or []))
                             self.messages.append(self._assistant_to_dict(msg))
                             self._persist(self.messages[-1])
                             if not msg.tool_calls:
                                 if self._plan_gate_on_finish():
                                     continue
+                                if self._inject_guidance():   # 收尾前到的追加指令
+                                    continue
                                 self.last_turns = turn + 1
                                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
                                 self._write_handoff(self._task_text)
+                                handoff.append_auto_summary(
+                                    self.toolset.root, msg.content or "")
                                 if not getattr(resp, "pi_streamed", False):
                                     print(f"\n[{self.name}] {msg.content}")
                                 else:
@@ -612,17 +661,24 @@ class CodingAgent:
                     growth_samples.append(max(0, prompt_tokens - last_prompt_tokens))
                     growth_samples = growth_samples[-3:]
                 last_prompt_tokens = prompt_tokens or None
+                self._last_prompt_tokens = last_prompt_tokens
+                self._last_prompt_at = self._prompt_at
                 tokens_in += prompt_tokens
                 tokens_out += getattr(usage, "completion_tokens", 0) or 0
             msg = resp.choices[0].message
             self.messages.append(self._assistant_to_dict(msg))
             self._persist(self.messages[-1])
+            self._log_turn(int((time.monotonic() - t_chat) * 1000),
+                           usage, len(msg.tool_calls or []))
             if not msg.tool_calls:          # 模型不再调工具 = 任务结束
                 if self._plan_gate_on_finish():
+                    continue
+                if self._inject_guidance():   # 收尾前到的追加指令，别留到下一轮
                     continue
                 self.last_turns = turn + 1
                 self._log_end("done", turn + 1, t0, tokens_in, tokens_out)
                 self._write_handoff(self._task_text)
+                handoff.append_auto_summary(self.toolset.root, msg.content or "")
                 if not getattr(resp, "pi_streamed", False):
                     print(f"\n[{self.name}] {msg.content}")
                 else:
@@ -651,7 +707,12 @@ class CodingAgent:
                 stale_rounds = 0
         self.last_turns = turn + 1
         self._log_end(stop_reason or "max_turns", turn + 1, t0, tokens_in, tokens_out)
-        if stop_reason:
+        if stop_reason == "plan_blocked":
+            import plan as PLAN
+            b = (PLAN.blocked_steps(PLAN.load(self.toolset.root)) or [{}])[0]
+            print(f"\n[{self.name}] 需要人工介入：计划第 {b.get('id', '?')} 步被标记为阻塞"
+                  f"（{b.get('reason', '')}）。解除阻塞后请说明继续。")
+        elif stop_reason:
             print(f"\n[{self.name}] {stop_reason}")
         else:
             print(f"\n[{self.name}] 已达到最大轮数限制，未给出总结。")
@@ -684,6 +745,43 @@ class CodingAgent:
             print(f"[{self.name}] 续跑：新任务里说明「继续上次未完成的工作」{where}")
         except Exception:
             pass
+
+    @staticmethod
+    def _cached_tokens(usage) -> int:
+        """缓存命中 token（各厂商字段不同：有就记，没有记 0）。"""
+        if not usage:
+            return 0
+        hit = getattr(usage, "prompt_cache_hit_tokens", None)
+        if hit is None:
+            det = getattr(usage, "prompt_tokens_details", None)
+            hit = getattr(det, "cached_tokens", None) if det is not None else None
+        try:
+            return int(hit or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _context_tokens(self, last_prompt_tokens):
+        """当前上下文 token 的估计值：上次实测 + 其后新增消息的估算。
+
+        每次新任务都会走到这里；`last_prompt_tokens` 为空（新进程/后端不返回
+        usage）时返回 None，交给压缩层用 CJK 感知的估算兜底。"""
+        if last_prompt_tokens is None:
+            return None
+        at = min(int(getattr(self, "_last_prompt_at", 0) or 0), len(self.messages))
+        try:
+            return int(last_prompt_tokens) + estimate_tokens(self.messages[at:])
+        except Exception:
+            return int(last_prompt_tokens)
+
+    def _log_turn(self, ms: int, usage, tool_calls: int) -> None:
+        """记录每轮模型调用的耗时与用量——「轨迹」时间线面板的数据来源。"""
+        journal.log_event(
+            self.name, "turn", ms=max(0, int(ms)),
+            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
+            completion_tokens=(int(getattr(usage, "completion_tokens", 0) or 0)
+                               if usage else 0),
+            cached_tokens=self._cached_tokens(usage),
+            tool_calls=max(0, int(tool_calls or 0)), run_id=self._run_id)
 
     def _log_end(self, status, turns, t0, tokens_in, tokens_out):
         self._emit_status("idle")
@@ -749,6 +847,36 @@ class CodingAgent:
         except Exception:
             return ""
 
+    def _inject_guidance(self) -> int:
+        """把运行中用户追加的指令注入当前对话；返回注入条数（0=没有）。
+
+        GUI 在运行中发来的消息仍带任务协议哨兵，必须先 parse_task_line 解析，
+        否则模型会看到 `@@PI-TASK@@{...}` 原文。"""
+        try:
+            import stdin_broker
+            if not stdin_broker.active():
+                return 0
+            n = 0
+            for g in stdin_broker.get().drain_guidance():
+                if not g.strip():
+                    continue
+                text, _imgs = parse_task_line(g)
+                text = strip_surrogates(text).strip()
+                if not text:
+                    continue
+                msg = {"role": "user",
+                       "content": ("（用户在执行过程中的追加指令，针对当前任务："
+                                   "请据此调整当前工作，不要重开任务）"
+                                   + chr(10) + text[:2000])}
+                self.messages.append(msg)
+                self._persist(msg)
+                journal.log_event(self.name, "guidance", text=text[:200])
+                print(f"  [{self.name}] 收到追加指令: {text[:80]}")
+                n += 1
+            return n
+        except Exception:
+            return 0
+
     def _read_extra_notes(self) -> str:
         """模型写在 .jm/handoff-notes.md 的语义补充（失败原因/下一步），可选。"""
         try:
@@ -773,13 +901,24 @@ class CodingAgent:
                 if m.get("role") == "assistant" and isinstance(m.get("content"), str)                         and m["content"].strip():
                     last = m["content"]
                     break
+            notes = self._handoff_extra
+            try:                             # 阻塞原因必须进交接：这是给人看的
+                import plan as PLAN
+                blocked = PLAN.blocked_steps(PLAN.load(self.toolset.root))
+                if blocked:
+                    line = "计划阻塞：" + "；".join(
+                        f"第{s.get('id')}步 {s.get('step')}（{s.get('reason', '')}）"
+                        for s in blocked[:5])
+                    notes = line + (("\n" + notes) if notes else "")
+            except Exception:
+                pass
             content = handoff.draft_from_state(
                 self.toolset.root,
                 goal=task or (self._task_text or ""),
                 changes=self.toolset.changed_paths,
                 refusals=sorted(getattr(self.toolset, "refusal_log", []) or []),
                 last_summary=last,
-                extra_notes=self._handoff_extra)
+                extra_notes=notes)
             handoff.write(self.toolset.root, content)
         except Exception:
             pass
@@ -937,7 +1076,10 @@ def main():
         env_file = sandbox._env_file(env_vars)
         cmd = sandbox.build_run_command(Path.cwd(), "agent", env_file)
         print("[沙箱] 在容器内运行引擎（项目目录已挂载到 /workspace）…")
-        proc = subprocess.Popen(cmd)
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.Popen(cmd, **kwargs)
         sandbox.cleanup_when_done(proc, env_file)
         sys.exit(proc.wait())
     if "--review" in argv:                # 审查当前项目最近的改动（写/审分离）

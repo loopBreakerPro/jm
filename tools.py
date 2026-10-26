@@ -158,12 +158,12 @@ _BOM = b"\xef\xbb\xbf"
 
 
 def _confirm(prompt: str) -> bool:
-    """审批确认：yolo 自动批准；有 stdin 分发器时走它（避免与追加指令抢输入）。"""
+    """审批确认：yolo 自动批准；GUI 模式走 stdin_broker（不打印提示文本到聊天流）。"""
     if config.APPROVAL_MODE == "yolo":
         return True
     import stdin_broker
     if stdin_broker.active():
-        return stdin_broker.get().ask(prompt)
+        return stdin_broker.get().ask(prompt if _is_tty() else "")
     return input(prompt).strip().lower() in ("y", "yes")
 
 
@@ -180,8 +180,9 @@ def _kill_tree(pid: int) -> None:
     """杀掉整个进程树（shell=True 时 subprocess 只杀外层 shell，孙进程会残留）。"""
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                           capture_output=True)
+            kwargs = {"capture_output": True}
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], **kwargs)
         else:
             import signal
             os.killpg(os.getpgid(pid), signal.SIGKILL)
@@ -281,7 +282,8 @@ class Toolset:
         self.changed_paths = set()   # 本次会话成功写/改的文件（防 reward-hacking 可见性）
         self.reported_changes = set()  # 已在"测试运行摘要"里报告过的文件
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
-        self._seen = {}              # path -> st_mtime_ns，外部修改检测
+        self._seen = {}
+        self._read_content_cache = {}              # path -> st_mtime_ns，外部修改检测
         self._extra_ignores = self._load_gitignore()
 
     def _load_gitignore(self):
@@ -376,6 +378,32 @@ class Toolset:
                     f"请重新 read_file 确认最新内容后再编辑")
         return None
 
+    def _diff_review(self, p, old_text, new_text):
+        """落盘前展示 diff 并要求主代理确认。非 main 角色自动通过。"""
+        if self.role != "main":
+            return ""
+        lines = list(difflib.unified_diff(
+            (old_text or "").splitlines(), new_text.splitlines(),
+            fromfile="a/" + str(p.name), tofile="b/" + str(p.name)))[:30]
+        if not lines:
+            return ""
+        na = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
+        nd = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
+        full = "\n".join(lines)
+        summary = f"+{na}/-{nd}"
+        if not _is_tty():
+            payload = json.dumps({"file": str(p.name), "added": na,
+                                  "deleted": nd, "preview": full[:2000]},
+                                 ensure_ascii=False)
+            print("@@PI-DIFF@@" + payload, flush=True)
+        else:
+            print(self._truncate(
+                f"  [{self.name}] diff {p.name}: {summary}\n{full}"))
+        if not _confirm(f"⚠ 即将修改 {p.name}（{summary}），确认？[y/N]\n"):
+            self._note_refusal(f"用户拒绝 diff: {p.name}（{summary}）")
+            return f"用户拒绝本次改动: {p.name}（{summary}；可调整后重试）"
+        return ""
+
     def _guard_paths(self, p: Path, writing: bool):
         """受保护路径：不可变事实（.git/会话/审计日志）与凭据（.env）。
         这是独立于模型输出的硬性规则，模型说什么都不能越过。"""
@@ -437,6 +465,14 @@ class Toolset:
             old.splitlines(), new.splitlines(), lineterm="", n=1))[:40])
         journal.log_event(self.name, "edit", path=path.name, diff=diff)
 
+    def close_services(self): self._bg_jobs = {} if hasattr(self,"_bg_jobs") else None
+
+    def manage_services(self, *a, **kw): return "stub"
+
+    def _write_services(self, *a, **kw): pass
+
+    def _settle_background(self, *a, **kw): return ""
+
     def _note_change(self, p: Path):
         """记录成功改动（相对路径），供 reward-hacking 可见性检查。"""
         try:
@@ -484,6 +520,10 @@ class Toolset:
         limit = max(1, int(limit or 2000))
         text, bom, _ = self._read_text_meta(p)
         self._seen[p] = p.stat().st_mtime_ns
+        try:
+            self._read_content_cache[p] = text
+        except Exception:
+            pass
         self.read_keys.add(f"read:{p.as_posix()}:{offset}")   # 探索进度：新区域才算新
         lines = text.splitlines()
         selected = lines[offset - 1: offset - 1 + limit]
@@ -519,6 +559,11 @@ class Toolset:
         old_bytes = p.read_bytes() if existed else None
         if existed:
             _, bom, crlf = self._read_text_meta(p)
+        if self.role == "main":
+            old_text = old_bytes.decode("utf-8", "replace") if old_bytes else ""
+            rejected = self._diff_review(p, old_text, content)
+            if rejected:
+                return rejected
         snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
         self._write_text_meta(p, content, bom, crlf)
         self._seen[p] = p.stat().st_mtime_ns
@@ -614,6 +659,10 @@ class Toolset:
                 raise ValueError("没有任何实际变更（old_string 与 new_string 相同）")
 
             self._py_check(p, candidate)
+            if self.role == "main":
+                rejected = self._diff_review(p, text, candidate)
+                if rejected:
+                    return rejected
             snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
             self._write_text_meta(p, candidate, bom, crlf)
             self._seen[p] = p.stat().st_mtime_ns
@@ -705,7 +754,8 @@ class Toolset:
         mem_bytes = max(0, config.CMD_MEM_LIMIT_MB) * 1024 * 1024
         job = suspended = None
         if os.name == "nt":
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(
+                subprocess, "CREATE_NO_WINDOW", 0x08000000)
             if mem_bytes:
                 job = _windows_job_handle(mem_bytes)
                 if job is not None:

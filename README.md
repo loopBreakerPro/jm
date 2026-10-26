@@ -70,6 +70,17 @@ pyinstaller --onefile --windowed --name jm app.py     # 产物 dist/jm.exe
 - 界面：**选择文件夹**（智能体根目录随切换，等价 `-C`）、单智能体/团队模式、
   实时日志流、**危险操作的批准/拒绝按钮**（终端里的 `[y/N]` 卡点变成 UI）、
   停止（杀整个进程树）、**检查更新**（对比 GitHub Releases 最新 tag）；
+- **「轨迹」面板**：按最近一次任务展开每轮模型调用与工具调用（耗时条、输入/输出
+  token、缓存命中、失败标红、计划阻塞），用来回答"时间花在哪、哪步在重试"；
+- **停止后可续接**：引擎重启时自动用上次打印的会话文件 `--resume`（分叉），
+  不会出现"点了停止→再发消息→上下文清零"；中断在工具执行中产生的未完成工具组
+  会在恢复时安全丢弃；
+- **反馈可见**：发送失败会保留输入并提示（不再静默清空）；活动指示器按单次
+  调用/工具计时；引擎 90 秒没有任何输出时显示显式警示（可停止），不再只有
+  "等待模型"；单行渲染异常不会吞掉整批输出；本轮结束有"── 本轮完成 ──"分隔线
+  和状态栏提示，用户不在底部时圆点变为"有新输出，点击查看"；
+- **请求有超时**：单次 API 调用 120 秒（`API_TIMEOUT`），超时最多重试 2 次，
+  半开连接不会让界面无限等下去；运行中收到的追加指令在收尾前也会被处理；
 - `jm.exe --jm-cli agent|team [args...]`：打包版内置的 CLI 入口，
   支持全部命令行参数（含 `-C`）——桌面与命令行同一引擎；
 - 发新版本：改 `config.VERSION` → 提交并打 tag → 重新构建 → 发布
@@ -133,9 +144,10 @@ pyinstaller --onefile --windowed --name jm app.py     # 产物 dist/jm.exe
 | 要素 | 实现 |
 |---|---|
 | 计划存储 | `.jm/plan.json`（受保护：只有 `update_plan` 能写，`write_file`/`edit_file` 一律拒绝） |
-| 计划结构 | `{goal, steps:[{id, step, status}], approved}`；状态 `pending/in_progress/completed`，最多一个 in_progress，completed 不可回退 |
+| 计划结构 | `{goal, steps:[{id, step, status, reason?}], approved}`；状态 `pending/in_progress/completed/blocked`，最多一个 in_progress；`blocked` 必须给 reason |
 | 更新语义 | **每次提交完整列表**（对齐 Codex 的 update_plan），服务端校验，非法直接拒绝 |
 | 执行闸门 | exec 模式把计划当契约注入系统提示；未完成时每轮附进度提醒，模型想收工则**强推**（`PLAN_ENFORCE_NUDGES` 默认 3，有界）；照旧受 MAX_TURNS/预算约束 |
+| 阻塞即交人 | 模型把某步标为 `blocked`（必须写卡在哪、需要什么人工介入）→ 引擎**下一轮开始前立即停止**（不再花 API 钱），打印「需要人工介入」，原因写进交接笔记；桌面卡片红色显示，不再提供「执行」按钮 |
 | 原子切换 | 批准时先把 `approved` 落盘，再创建执行会话、最后才发"开始实施"——不会出现"切了模式没发指令"或反之 |
 | 桌面版 | 权限下拉新增「计划（只读，先出计划）」；顶部计划卡片显示步骤与状态，三个按钮：**执行（保留上下文）/ 清空上下文执行 / 继续规划** |
 
@@ -160,7 +172,7 @@ python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
 2. **中止即交接**：轮数上限 / 打转 / 预算中止时，自动写 `.jm/handoff.md` 并打印
    中止摘要（目标、改动文件数与回滚命令、被拒绝的操作、续跑指引）——不再只留一行原因。
 3. **计划模式**（`--plan`）：只读调研 → 输出结构化计划（目标与验收、分步骤、
-   风险与回滚、待确认决策点）→ 保存 `.jm/plan.md`；**全程无写文件/执行命令工具**，
+   风险与回滚、待确认决策点）→ 保存 `.jm/plan.json`；**全程无写文件/执行命令工具**，
    确认后再去掉 `--plan` 让它执行。
 
 ## 三层记忆（对齐 Codex 的「交接班」范式）
@@ -171,7 +183,8 @@ python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
 |---|---|---|
 | **当前工作台** | messages + 自适应压缩 | 窗口内滚动，最近 N 轮完整保留 |
 | **交接笔记** | `.jm/handoff.md` | 目标 / 已改动文件 / **被拒绝的操作（别再试）** / 最近结论 / 模型补充（`.jm/handoff-notes.md`）。任务结束时与压缩前**由引擎规则生成**（不额外花 token），新会话自动注入（≤2000 字符） |
-| **可搜索档案** | `search_history` 工具 + `sessions/*.jsonl` | 模型可用正则检索历轮原话/报错/工具输出；只读 `sessions/`、结果脱敏、限量 8 条；想不起早前结论时**查回原文**而不是凭猜测重来 |
+| **自动结论摘录** | `.jm/handoff-notes.md` 标记块 | 任务正常结束时，引擎把模型最终回答的**前 300 字**写进 `<!-- jm:auto-summary -->` 块（幂等替换、不覆盖手写内容）——规则拼装拿不到「方案 B 为什么被否决」这类语义，这里兜住 |
+| **可搜索档案** | `search_history` 工具 + `sessions/*.jsonl` | 正则检索历轮原话/报错/工具输出；只读 `sessions/`、结果脱敏；**归一化去重 + 角色加权（用户原话 > 助手正文 > 工具输出）+ 单会话限额**，最多 8 条唯一片段；想不起早前结论时**查回原文**而不是凭猜测重来 |
 
 注入策略：仅当项目已信任（与 AGENTS.md 同级防护，防止恶意仓库写笔记影响行为）。
 `.jm/` 建议加入项目 .gitignore（属运行态，不宜入库）。
@@ -196,8 +209,7 @@ python agent.py --resume <会话> --execute-plan   # 保留规划上下文执行
 
 ```bash
 # 1. 需要 Docker Desktop 已启动；CLI 不在 PATH 时可指定
-set DOCKER_BIN=D:\Docker\Desktop
-esourcesin\docker.exe
+set DOCKER_BIN=D:\Docker\Desktop\resources\bin\docker.exe
 
 # 2. 首次构建引擎镜像（约 1-2 分钟）
 python agent.py --build-image
@@ -211,6 +223,8 @@ python agent.py --sandbox "检查这个项目的安全问题"
 
 桌面版：⚙ 设置 → **沙箱模式**开关（自动检测 Docker 与镜像状态，新会话生效）。
 冻结的 `jm.exe` 内不含源码，需在源码目录构建过镜像后才能开启。
+沙箱模式会把 `--plan` / `--read-only` / `--resume` 等引擎参数一并传入容器；
+停止后重启的自动恢复使用项目内相对路径，容器内 `/workspace` 可见。
 
 ## 安全基线（纵深防御）
 
@@ -225,12 +239,38 @@ python agent.py --sandbox "检查这个项目的安全问题"
   禁止写改——原始历史不可篡改，messages 只是可重建的工作视图；
 - **防自我解除防护**：jm 自身源码（tools.py 等 9 个文件）默认禁改，
   防止模型删掉拦截规则；改造本体时临时设 `PROTECT_SELF=0`；
-- **命令资源限制**：内存上限默认 1GB（`CMD_MEM_LIMIT_MB`，0 关闭），Windows 用
-  Job Object（附带宿主退出时清理孤儿进程），POSIX 用 rlimit，失败优雅降级。
-  **如实标注**：Job 对直接子进程有效（已实测约束）；在本开发机的沙箱环境中，
-  经 shell 派生的孙进程未继承 Job 成员资格（已实测逃逸），故内存上限按
-  "尽力而为"对待，硬保障仍依赖超时杀树与预算；彻底方案（出生即入 Job 的
-  attribute-list 派生）列为开放项；
+- **命令资源限制与后台进程治理**：内存上限默认 1GB（`CMD_MEM_LIMIT_MB`，0 关闭），
+  POSIX 用 rlimit；Windows 每条命令一个 Job Object（恒开
+  `KILL_ON_JOB_CLOSE`），超时用 `TerminateJobObject` 只终止该命令的树。
+  **实测约束**：`start /b` 等会逃出 Job（关句柄杀不掉），但父进程链（即使启动器
+  已退出）仍可枚举；逃逸进程被**从深到浅**重新收养，且 Windows 限制"一个全新
+  Job 只能收养一个进程"，因此**一个服务一个 Job**（收养后引擎被强杀时由
+  `KILL_ON_JOB_CLOSE` 连带清理，已用硬退出实验验证）。收不进 Job 的进程立即
+  结束；后台命令不再等到超时（子进程继承管道曾导致每条 `start /b` 白等一个
+  timeout）。登记表 `.jm/services.json` 由引擎独占写、工具层禁改，GUI「轨迹」
+  面板展示服务/端口，`engine_pid` 用于识别已退出引擎的过期记录；
+  **仍存在的边界**：经服务管理器 / WMI / 计划任务启动的进程不属于子进程树，
+  不在覆盖范围内；
+- **设置跨版本共享**：`settings.json` / `workspaces.json` 存储在用户固定目录
+  （Windows `%APPDATA%/jm/`，POSIX `~/.config/jm/`），exe 更新/更换位置不再
+  丢配置；首次启动自动从旧位置迁移；
+- **团队模式停止后可续接**：引擎打印团队状态文件路径 → GUI 捕获 → 重启时
+  自动 `--resume`；resume 前会丢弃尾部未完成的工具调用（crash 安全）；
+- **会话生命周期管理**：默认 30 天保留期（`RETENTION_DAYS`），自动清理过期
+  sessions/logs/snapshots；GUI 侧栏每条会话可删除，项目底部有“清除全部”按钮；
+- **引擎子进程不弹黑窗**：Windows 上设置 `CREATE_NO_WINDOW`（`jm.exe` 本身
+  是 `--windowed` 打包，子进程原来会创建控制台窗口一闪而过）；
+  （已实测）——GUI 停止/引擎退出时按容器名执行 `docker rm -f`，不留孤儿容器；
+- **命令 stdin 隔离**：`run_command` 的子进程 stdin 指向 DEVNULL（对齐 Codex 的
+  `StdioPolicy::RedirectForShellTool`）——否则命令里的 `input()` 会吃掉 GUI 管道
+  中的下一条任务协议；
+- **POSIX 父死信号**：Linux 子进程在 `preexec_fn` 里设置 `PR_SET_PDEATHSIG`
+  （并处理 fork/exec 竞态），引擎被 SIGKILL 时子进程收到 SIGTERM——对应 Windows
+  的 `KILL_ON_JOB_CLOSE`；
+- **显式保留后台服务**：默认所有受管后台服务随引擎退出清理；用户明确要求
+  “让服务一直跑”时，模型可调用 `manage_services(action="keep")` 放行
+  （主代理二次确认、子代理无权），语义对齐 Codex 的 `preserve_descendants`：
+  保留后不再受引擎生命周期约束，需人工停止；GUI「轨迹」面板标记“已保留”；
 - **子进程环境净化**：模型驱动的命令与 MCP 服务器默认剔除名称含密钥特征的
   环境变量（API_KEY/*TOKEN*/*SECRET* 等），防 `print(os.environ)` 把密钥打进
   上下文（均有修复前取证）；`ENV_ALLOW` 可显式豁免；
@@ -265,16 +305,19 @@ python agent.py --sandbox "检查这个项目的安全问题"
   ——`tool_call_id` 配对永远完整，API 不会报协议错误；
 - 保留边界按**轮**计算：system、最初 user 任务、最近 N 轮完整对话不动，
   边界只会落在 user/assistant 消息上，不会切进工具组；
-- **自适应留白触发**：**优先用上轮 API 实测的 `usage.prompt_tokens` + 近几轮
-  实测增长率**判断——触发线 = `CONTEXT_TOKENS - headroom`，其中
-  `headroom = max(近几轮最大单轮增长 × 2, 保底 16000)`（夹在窗口 45% 以内）。
+- **自适应留白触发**：**优先用上轮 API 实测的 `usage.prompt_tokens` + 其后新增
+  消息的估算 + 近几轮实测增长率**判断——触发线 = `CONTEXT_TOKENS - headroom`，
+  其中 `headroom = max(近几轮最大单轮增长 × 2, 保底 16000)`（夹在窗口 45% 以内）。
   增长平缓的会话约 92% 才压（窗口几乎用满，不浪费）；突发读大文件的会话留白
   自动放大、提前触发，永远留出"再跑两轮"的余量。仅一轮实测（无增长率）时
-  用 `COMPACT_AT` 百分比自举；无实测（首轮/后端不返回 usage）退回字符近似
-  `COMPACT_HIGH`（默认 24k）预热。触发后折叠到 `COMPACT_LOW`（默认 12k 字符）
-  附近即停；已折叠的组带 `[已压缩]` 标记，下次直接跳过（幂等）；
-- **最大优先折叠**：折叠对象按体积从大到小贪心选择——同样的压缩量动最少的
-  组，保留的完整组最多，信息损失最小；
+  用 `COMPACT_AT` 百分比自举；**无实测（新任务首轮/后端不返回 usage）用 CJK
+  感知的 token 估算**（约 1 汉字=1 token、3.5 个其它字符=1 token）与真实窗口
+  比较（旧版固定 24k 字符水位会在 128k 窗口下把 4 万字符误判为"快满了"）。
+  触发后折叠到 `CONTEXT_TOKENS × COMPACT_TARGET_RATIO`（默认 35%）附近即停；
+  最近 `RECENT_TURNS` 轮始终完整保留，若这部分本身已超过目标，则只折更早的组；
+  已折叠的组带 `[已压缩]` 标记，下次直接跳过（幂等）；
+- **折叠策略可切换**：默认缓存感知时**新者优先**（保留更长的缓存前缀），
+  关闭缓存感知或强制压缩时按体积**最大优先**（同样的压缩量动最少的组）；
 - 触发时机在每轮工具组闭合之后、下一次模型调用之前（`CodingAgent.run` 循环顶部）；
 - 子代理的历史独立压缩，回传总代理的永远只有经 `redact()` 脱敏的最终摘要。
 

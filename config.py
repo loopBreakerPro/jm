@@ -42,8 +42,8 @@ MAX_IMAGE_MB = int(os.environ.get("MAX_IMAGE_MB", "4"))
 MAX_IMAGES = int(os.environ.get("MAX_IMAGES", "4"))
 
 # 保留期清理：sessions/logs/snapshots 中超过 N 天未修改的文件在启动时删除。
-# 默认 0 = 关闭（防止升级后误删历史）；建议 30
-RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "0"))
+# 默认 30 天；设 0 关闭（mtime 判定保证活跃文件天然安全）
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "30"))
 
 
 # GUI → 引擎的任务传输协议：多行任务经 JSON 转义为单行（input() 只能读单行），
@@ -98,15 +98,19 @@ NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "6"))
 # 上下文压缩（接近满即压缩，留白按实测增长率自适应，不浪费窗口）：
 # 有上轮 API 实测 prompt_tokens 时，headroom = max(近几轮最大单轮增长 ×
 # COMPACT_GROWTH_LOOKAHEAD, COMPACT_HEADROOM_FLOOR)，触发线 = 窗口 - headroom；
-# 无增长数据时退回 COMPACT_AT 百分比自举；无实测（首轮）退回字符近似 COMPACT_HIGH。
+# 无增长数据时退回 COMPACT_AT 百分比自举；无实测（新任务首轮/后端不返回 usage）
+# 退回 **CJK 感知的 token 估算**（约 1 汉字=1 token、3.5 个其它字符=1 token），
+# 与真实窗口比较——旧版用固定 24k 字符兜底，会在 128k 窗口下提前压缩。
 # CONTEXT_TOKENS 填所用模型的真实窗口：glm-4.6 约 20 万，Gemini/Qwen-long 可填 100 万
 CONTEXT_TOKENS = int(os.environ.get("CONTEXT_TOKENS", "200000"))
 COMPACT_AT = float(os.environ.get("COMPACT_AT", "0.6"))   # 自举期的触发比例
 COMPACT_GROWTH_LOOKAHEAD = int(os.environ.get("COMPACT_GROWTH_LOOKAHEAD", "2"))
 COMPACT_HEADROOM_FLOOR = int(os.environ.get("COMPACT_HEADROOM_FLOOR", "16000"))
 COMPACT_HEADROOM_MAX_RATIO = float(os.environ.get("COMPACT_HEADROOM_MAX_RATIO", "0.45"))
-COMPACT_HIGH = int(os.environ.get("COMPACT_HIGH", "24000"))
-COMPACT_LOW = int(os.environ.get("COMPACT_LOW", "12000"))
+# 折叠目标：压到窗口的这个比例（token）。太小会丢失过多上下文（旧值 12k 字符
+# 在 128k 窗口下仅约 4k token，一次压缩几乎清空历史）。
+COMPACT_TARGET_RATIO = min(0.8, max(0.1, float(
+    os.environ.get("COMPACT_TARGET_RATIO", "0.35"))))
 RECENT_TURNS = int(os.environ.get("RECENT_TURNS", "6"))
 
 # 压缩审计：原始消息在折叠前完整归档（模型只看压缩视图，审计/排障看原始记录）。
@@ -148,6 +152,9 @@ SESSION_DIR = os.environ.get("SESSION_DIR", "sessions")
 
 # API 调用指数退避重试次数（429/网络抖动/5xx）
 API_RETRIES = int(os.environ.get("API_RETRIES", "5"))
+# 单次请求超时（秒）：http 连接/读超时。不设上限时，半开连接可能让一次调用
+# 无限挂起（界面只能一直等）；超时后按 API_RETRIES 退避重试。
+API_TIMEOUT = int(os.environ.get("API_TIMEOUT", "120"))
 
 # 模型分级：总代理/规划用 PLANNER_MODEL（可填 deepseek-reasoner），子代理与单智能体用 MODEL
 PLANNER_MODEL = os.environ.get("PLANNER_MODEL") or MODEL

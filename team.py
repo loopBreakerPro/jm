@@ -253,8 +253,14 @@ class TeamAgent:
                  "workers": {str(w): a.messages for w, a in self.workers.items()}}
         d = Path(config.SESSION_DIR)
         d.mkdir(parents=True, exist_ok=True)
-        (d / "team-state.json").write_text(
-            json.dumps(strip_surrogates(state), ensure_ascii=False), encoding="utf-8")
+        path = d / "team-state.json"
+        path.write_text(json.dumps(strip_surrogates(state), ensure_ascii=False),
+                        encoding="utf-8")
+        rel = f"{config.SESSION_DIR}/team-state.json"
+        if not _stdout_is_tty():
+            print(f"团队状态已保存: {rel}")
+        else:
+            print(f"  [team] 团队状态已保存到 {rel}")
 
     @classmethod
     def resume(cls, path=None) -> "TeamAgent":
@@ -262,6 +268,17 @@ class TeamAgent:
         if not path.exists():
             raise FileNotFoundError(f"团队状态不存在: {path}")
         state = json.loads(path.read_text(encoding="utf-8"))
+        # 修复 crash 残留：末尾有未完成的工具调用就丢弃
+        coord = state.get("coordinator", [])
+        if coord:
+            import session
+            session._trim_incomplete_tail(coord)
+            state["coordinator"] = coord
+        for wid, msgs in list((state.get("workers") or {}).items()):
+            if msgs:
+                import session
+                session._trim_incomplete_tail(msgs)
+                state["workers"][wid] = msgs
         team = cls()
         team._loaded = {"coordinator": state.get("coordinator", []),
                         **{f"worker:{k}": v

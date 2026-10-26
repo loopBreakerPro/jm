@@ -4,7 +4,8 @@
   · 计划是**结构化 JSON**（`.jm/plan.json`），不是自由文本里的标签——
     工具通道写入 + 服务端校验，才能当契约用；
   · **每次提交完整列表**（对齐 Codex 的 update_plan 语义）：不维护增量/id 映射；
-  · 状态枚举 pending / in_progress / completed；最多一个 in_progress，completed 不可回退；
+  · 状态枚举 pending / in_progress / completed / blocked；最多一个 in_progress；
+    blocked 必须给出 reason——它是**交给人的信号**，不是让模型自己糊弄过去的状态；
   · 计划文件受保护：只能由 update_plan 工具写，write_file/edit_file 一律拒绝；
   · approved 标记落盘：模式切换"原子化"，崩了重启也知道计划已获批准。
 """
@@ -12,11 +13,12 @@ import json
 import time
 from pathlib import Path
 
-STATUSES = ("pending", "in_progress", "completed")
+STATUSES = ("pending", "in_progress", "completed", "blocked")
 PLAN_REL = ".jm/plan.json"
 LEGACY_PLAN_REL = ".pi/plan.json"         # 改名前的目录，仅读取兼容
 MAX_STEPS = 30
 MAX_STEP_CHARS = 300
+MAX_REASON_CHARS = 200
 
 
 class PlanError(ValueError):
@@ -72,7 +74,14 @@ def normalize(steps, goal=None):
             raise PlanError(f"第 {i} 步状态非法: {status!r}（可选 {STATUSES}）")
         if status == "in_progress":
             seen_in_progress += 1
-        out.append({"id": i, "step": text[:MAX_STEP_CHARS], "status": status})
+        step = {"id": i, "step": text[:MAX_STEP_CHARS], "status": status}
+        if status == "blocked":
+            reason = str(item.get("reason") or "").strip()
+            if not reason:
+                raise PlanError(f"第 {i} 步标记 blocked 时必须给出 reason"
+                                f"（卡在哪、需要什么人工介入）")
+            step["reason"] = reason[:MAX_REASON_CHARS]
+        out.append(step)
     if seen_in_progress > 1:
         raise PlanError(f"最多一个步骤可以是 in_progress（当前 {seen_in_progress} 个）")
     return {"version": 1, "goal": (goal or "").strip()[:400], "steps": out,
@@ -110,6 +119,16 @@ def is_complete(plan) -> bool:
     return bool(total) and done == total
 
 
+def blocked_steps(plan):
+    """被标记为 blocked 的步骤（引擎据此立即停下、交给人处理）。"""
+    return [s for s in (plan or {}).get("steps") or []
+            if s.get("status") == "blocked"]
+
+
+def has_blocked(plan) -> bool:
+    return bool(blocked_steps(plan))
+
+
 def current_step(plan):
     for s in (plan or {}).get("steps") or []:
         if s.get("status") == "in_progress":
@@ -124,12 +143,16 @@ def render(plan, marks=True):
     """人类可读渲染（CLI 打印 / 系统提示注入共用）。"""
     if not plan:
         return "（无计划）"
-    icon = {"pending": "☐", "in_progress": "◐", "completed": "☑"} if marks else \
-           {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
+    icon = {"pending": "☐", "in_progress": "◐", "completed": "☑", "blocked": "⛔"} \
+        if marks else \
+           {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]", "blocked": "[!]"}
     done, total = progress(plan)
     lines = [f"计划（{done}/{total} 完成）" + (f" 目标: {plan['goal']}" if plan.get("goal") else "")]
     for s in plan.get("steps") or []:
-        lines.append(f"  {icon.get(s['status'], '?')} {s['id']}. {s['step']}")
+        line = f"  {icon.get(s['status'], '?')} {s['id']}. {s['step']}"
+        if s.get("status") == "blocked" and s.get("reason"):
+            line += f"（阻塞: {s['reason']}）"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -138,5 +161,11 @@ def contract_text(root) -> str:
     plan = load(root)
     if not plan:
         return ""
-    return ("\n\n# 已批准的执行计划（契约：按步骤推进，用 update_plan 更新状态；"
-            "未全部 completed 前不要收工）\n" + render(plan, marks=False)[:2500])
+    head = ("\n\n# 已批准的执行计划（契约：按步骤推进，用 update_plan 更新状态；"
+            "未全部 completed 前不要收工）\n")
+    if has_blocked(plan):
+        head += ("注意：已有步骤被标记为 blocked——引擎会立即停止并等待人工介入，"
+                 "不要假装完成，也不要绕过该步骤继续后续工作。\n")
+    head += ("规则：遇到无法自行解决的外部依赖（缺密钥/权限/需求矛盾），"
+             "把该步标为 blocked 并在 reason 里写清楚需要什么人工介入。\n")
+    return head + render(plan, marks=False)[:2500]

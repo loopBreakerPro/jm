@@ -57,10 +57,10 @@ def test_ptl_selfheal_retries_after_forced_compact(tmp_path, monkeypatch, config
         root = __import__('pathlib').Path('.')
     a.toolset = _TS()
 
-    saved = (config.CONTEXT_TOKENS, config.COMPACT_HIGH, config.AUDIT_ARCHIVE)
-    config.CONTEXT_TOKENS, config.COMPACT_HIGH, config.AUDIT_ARCHIVE = 10 ** 9, 10 ** 9, False
+    saved = (config.CONTEXT_TOKENS, config.AUDIT_ARCHIVE)
+    config.CONTEXT_TOKENS, config.AUDIT_ARCHIVE = 10 ** 9, False
     result = a.run("任意任务")
-    config.CONTEXT_TOKENS, config.COMPACT_HIGH, config.AUDIT_ARCHIVE = saved
+    config.CONTEXT_TOKENS, config.AUDIT_ARCHIVE = saved
     assert result == "好了" and calls["n"] == 2     # 自愈重试成功
     assert a._ptl_retried is True
     # 大工具组确实被折叠

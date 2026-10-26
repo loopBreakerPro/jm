@@ -14,6 +14,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -25,6 +26,21 @@ from pathlib import Path
 BASE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent
 
+# 用户级配置目录（跨 exe 版本/源码目录共享，避免"切换后配置消失"）
+if sys.platform == "win32":
+    _USER_DIR = Path(os.environ.get("APPDATA",
+                     os.path.expandvars(r"%USERPROFILE%\AppData\Roaming"))) / "jm"
+else:
+    _USER_DIR = Path(os.environ.get("XDG_CONFIG_HOME",
+                     os.path.expanduser("~/.config"))) / "jm"
+
+# 兼容旧位置：第一次启动时若用户目录无配置，从旧位置迁移
+_OLD_SETTINGS = [
+    BASE_DIR / "settings.json",                                  # jm 根目录
+    BASE_DIR.parent / "settings.json" if BASE_DIR.name == "dist" else None,  # 上级目录
+    Path(__file__).resolve().parent / "settings.json",           # 源码目录
+]
+
 import config
 
 try:
@@ -33,6 +49,7 @@ except Exception:
     _tools = None
 
 _APPROVAL_MARK = "[y/N]"
+_SESSION_RECORD = re.compile(r"(?:本会话记录|团队状态已保存)\s*[:：]\s*(\S+)")
 
 
 def _rel_time(ts: float) -> str:
@@ -66,31 +83,63 @@ class AgentProcess:
         self.cursor = 0
         self.awaiting = False
         self.lock = threading.Lock()
+        self._container = None        # 沙箱容器名（CLI 被强杀时容器可能继续运行）
+        self.session_file = None      # 引擎打印的会话文件（重启时自动 --resume）
+        self._ever_started = False    # 是否启动过（区分首次启动与停止后重启）
+
+    def _base_argv(self):
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--jm-cli", self.mode]
+        return [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
 
     def _argv(self):
-        if getattr(sys, "frozen", False):
-            argv = [sys.executable, "--jm-cli", self.mode]
-        else:
-            argv = [sys.executable, "-u", str(BASE_DIR / f"{self.mode}.py")]
+        """非沙箱模式的完整命令行（测试会覆盖本方法注入桩脚本）。"""
+        return self._base_argv() + self._engine_flags()
+
+    def _resume_arg(self):
+        """重启时要恢复的会话：显式载入的文件优先，否则用引擎上次打印的会话文件。"""
+        p = getattr(self, "_resume_file", None)
+        if not p:
+            return None
+        if self.sandbox and os.path.isabs(p):
+            try:                       # 容器只挂载项目目录：绝对路径转相对路径
+                return str(Path(p).resolve().relative_to(Path(self.cwd).resolve()))
+            except ValueError:
+                self.lines.append("[恢复] 该会话文件不在项目目录内，沙箱模式下无法恢复")
+                return None
+        return p
+
+    def _engine_flags(self):
+        flags = []
         if self.plan_phase == "plan":
-            argv += ["--plan"]
+            flags.append("--plan")
         elif self.plan_phase == "execute":
-            argv += ["--execute-plan"]
+            flags.append("--execute-plan")
         elif self.readonly:
-            argv += ["--read-only"]
+            flags.append("--read-only")
         if self.approval == "yolo":
-            argv += ["--approval-mode", "yolo"]
-        if getattr(self, "_resume_file", None):
-            argv += ["--resume", self._resume_file]
+            flags += ["--approval-mode", "yolo"]
+        resume = self._resume_arg()
+        if resume:
+            flags += ["--resume", resume]
             self._resume_file = None
-        return argv
+        return flags
 
     def start(self):
         if self.proc and self.proc.poll() is None:
             return False
+        # 停止/崩溃后重启：自动沿用上次会话/团队状态，避免"继续"变成从零开始。
+        auto = False
+        if (self._ever_started and self.session_file
+                and not getattr(self, "_resume_file", None)):
+            target = Path(self.cwd) / self.session_file
+            if target.exists():
+                self._resume_file = self.session_file
+                auto = True
+        self._ever_started = True
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
                **self.env_extra}
-        argv, run_cwd, env_file = self._argv(), self.cwd, None
+        env_file = None
         if self.sandbox:
             import sandbox as SB
             ok, reason = SB.available()
@@ -103,25 +152,51 @@ class AgentProcess:
                       "CONTEXT_TOKENS", "ALLOW_NETWORK", "NET_ALLOW")}
             vars_ = {k: v for k, v in vars_.items() if v}
             env_file = SB._env_file(vars_)
-            argv = SB.build_run_command(self.cwd, "agent", env_file)
+            # 容器内的引擎参数（--plan/--read-only/--resume 等）必须透传
+            argv = SB.build_run_command(self.cwd, "agent", env_file,
+                                        engine_args=self._engine_flags())
             run_cwd = None                        # docker CLI 用进程默认目录
+            try:
+                i = argv.index("--name")
+                self._container = argv[i + 1]
+            except (ValueError, IndexError):
+                self._container = None
             self.lines.append("[沙箱] 引擎运行在 Docker 容器内（仅挂载当前项目目录）")
-        self.proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-            errors="replace", cwd=run_cwd, env=env)
+        else:
+            argv, run_cwd = self._argv(), self.cwd
+        if auto:
+            self.lines.append("[恢复] 引擎重启，已自动沿用上次会话上下文（分叉）")
+        kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
+                  "stderr": subprocess.STDOUT, "text": True, "encoding": "utf-8",
+                  "errors": "replace", "cwd": run_cwd, "env": env}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | getattr(
+                subprocess, "DETACHED_PROCESS", 0x00000008)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0            # SW_HIDE
+            kwargs["startupinfo"] = si
+        self.proc = subprocess.Popen(argv, **kwargs)
         if env_file is not None:
             SB.cleanup_when_done(self.proc, env_file)   # 进程退出后再清理（避免读取竞态）
         threading.Thread(target=self._pump, daemon=True).start()
         return True
 
+    def _note_line(self, line: str) -> None:
+        """捕获引擎启动时打印的“本会话记录: sessions/…”，供重启时 --resume。"""
+        m = _SESSION_RECORD.search(line)
+        if m:
+            self.session_file = m.group(1).strip()
+
     def _pump(self):
         try:
             for line in self.proc.stdout:
+                s = line.rstrip("\n")
                 with self.lock:
-                    self.lines.append(line.rstrip("\n"))
+                    self.lines.append(s)
                     if _APPROVAL_MARK in line:
                         self.awaiting = True
+                self._note_line(s)
         except Exception:
             pass
         finally:
@@ -129,6 +204,22 @@ class AgentProcess:
                 if self.lines and self.lines[-1] != "(引擎已退出)":
                     self.lines.append("(引擎已退出)")
                 self.awaiting = False
+            self._docker_rm()          # CLI 被外部杀死时容器可能还在跑
+
+    def _docker_rm(self):
+        """强制删除本会话的沙箱容器（--rm 只在容器自然退出时生效）。"""
+        name = getattr(self, "_container", None)
+        if not name:
+            return
+        self._container = None
+        try:
+            import sandbox as SB
+            kwargs = {"capture_output": True, "timeout": 20, "env": SB.docker_env()}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.run([SB.docker_exe() or "docker", "rm", "-f", name], **kwargs)
+        except Exception:
+            pass
 
     def send(self, text: str, raw: bool = False, images=None):
         if self.title == "新会话" and text.strip():
@@ -170,6 +261,7 @@ class AgentProcess:
                 self.proc.wait(timeout=5)
             except Exception:
                 pass
+        self._docker_rm()
         return not self.running()
 
 
@@ -184,14 +276,46 @@ class Api:
         self.workdir = BASE_DIR
         self._migrate_settings()         # 首次：把 .env 迁移为默认提供商
 
-    # ---- 模型提供商设置（settings.json，随安装目录）----
+    # ---- 模型提供商设置（用户目录，跨版本/安装位置共享）----
     def _settings_file(self):
-        return BASE_DIR / "settings.json"
+        return _USER_DIR / "settings.json"
+
+    def _workspaces_file(self):
+        return _USER_DIR / "workspaces.json"
+
+    def _init_user_dir(self):
+        _USER_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _migrate_to_user_dir(self, old_settings):
+        """首次启动：若用户目录无配置，尝试从旧位置迁移。"""
+        self._init_user_dir()
+        new = self._settings_file()
+        if new.exists():
+            return new, False
+        for src in _OLD_SETTINGS:
+            if src and src.exists():
+                try:
+                    import shutil
+                    shutil.copy2(src, new)
+                except OSError:
+                    data = json.loads(src.read_text(encoding="utf-8"))
+                    self._save_settings(data)
+                # 也迁移工作区列表
+                old_ws = src.parent / "workspaces.json"
+                new_ws = self._workspaces_file()
+                if old_ws.exists() and not new_ws.exists():
+                    try:
+                        import shutil
+                        shutil.copy2(old_ws, new_ws)
+                    except OSError:
+                        pass
+                return new, True
+        return new, False
 
     def _migrate_settings(self):
-        """首次打开设置：把当前 .env 的有效配置迁移为第一个提供商。"""
-        f = self._settings_file()
-        if f.exists() or not config.API_KEY:
+        """首次：迁移旧配置到用户目录；若全部缺失则从 .env 自举。"""
+        new, _ = self._migrate_to_user_dir(self._settings_file())
+        if new.exists() or not config.API_KEY:
             return
         try:
             self._save_settings({"providers": [{
@@ -252,7 +376,8 @@ class Api:
         return out
 
     def save_provider(self, index, provider):
-        """新增（index=null）或编辑提供商。必填：base_url/api_key/model。"""
+        """新增（index=null/""/true/-1 等一切非正常序号）或编辑（0 ≤ index < len）提供商。
+        必填：base_url/api_key/model。"""
         data = self._load_settings()
         providers = data.setdefault("providers", [])
         clean = {"name": str(provider.get("name") or "未命名").strip()[:30],
@@ -262,7 +387,8 @@ class Api:
                  "planner_model": str(provider.get("planner_model") or "").strip()}
         if not clean["base_url"] or not clean["api_key"] or not clean["model"]:
             return {"ok": False, "msg": "BASE_URL、API_KEY、模型 均为必填"}
-        if index is None or index >= len(providers):
+        if (not isinstance(index, int) or isinstance(index, bool) or index < 0
+                or index >= len(providers)):
             providers.append(clean)
             if data.get("active", -1) < 0:
                 data["active"] = len(providers) - 1
@@ -375,11 +501,12 @@ class Api:
         except Exception as e:
             return {"path": "", "error": f"{type(e).__name__}: {e}"}
 
-    # ---- 工作区注册表（多项目，持久化在 exe 旁）----
+    # ---- 工作区注册表（用户目录，跨版本/安装位置共享）----
     def _registry_file(self):
-        return BASE_DIR / "workspaces.json"
+        return _USER_DIR / "workspaces.json"
 
     def _load_registry(self):
+        self._init_user_dir()
         f = self._registry_file()
         if f.exists():
             try:
@@ -391,6 +518,7 @@ class Api:
 
     def _save_registry(self, projects):
         try:
+            self._init_user_dir()
             self._registry_file().write_text(
                 json.dumps({"projects": projects}, ensure_ascii=False), encoding="utf-8")
         except Exception:
@@ -600,6 +728,31 @@ class Api:
         ap.start()
         return {"ok": True, "key": key, "lines": list(ap.backlog)}
 
+    def delete_session(self, file):
+        """删除单个会话文件（当前项目内）。"""
+        p = Path(file)
+        if not p.is_absolute():
+            p = Path(self.workdir) / p
+        try:
+            if p.exists() and p.suffix == ".jsonl":
+                p.unlink()
+        except OSError:
+            return {"ok": False, "msg": "删除失败（文件可能被占用）"}
+        return {"ok": True}
+
+    def delete_sessions(self):
+        """删除当前项目的全部历史会话。"""
+        d = Path(self.workdir) / config.SESSION_DIR
+        count = 0
+        if d.exists():
+            for f in d.glob("session-*.jsonl"):
+                try:
+                    f.unlink()
+                    count += 1
+                except OSError:
+                    pass
+        return {"ok": True, "count": count}
+
     @staticmethod
     def _transcript_from_file(file, cap: int = 160):
         """会话 JSONL → 完整可读转写（最新 cap 行）：用户/助手全文预览、
@@ -682,8 +835,13 @@ class Api:
             if not p:
                 return {"plan": None}
             done, total = PLAN.progress(p)
+            blocked = PLAN.blocked_steps(p)
             return {"plan": p, "done": done, "total": total,
                     "complete": PLAN.is_complete(p),
+                    "blocked": bool(blocked),
+                    "blocked_steps": [{"id": s.get("id"), "step": s.get("step"),
+                                       "reason": s.get("reason", "")}
+                                      for s in blocked],
                     "text": PLAN.render(p)}
         except Exception as e:
             return {"plan": None, "error": f"{type(e).__name__}: {e}"}
@@ -737,6 +895,102 @@ class Api:
                 seen[e["path"]] = e
                 order.append(e["path"])
         return [{"path": p, "agent": seen[p]["agent"]} for p in order]
+
+    # ---- 回滚（撤销工具改动）----
+    def list_snapshots(self, limit=40):
+        """回滚面板数据：最近 N 个快照（时间/文件）。"""
+        try:
+            import snapshot
+            rows = snapshot.list_snapshots(self.workdir, limit)
+            total = snapshot.count(self.workdir)
+            return {"snapshots": rows, "total": total}
+        except Exception:
+            return {"snapshots": [], "total": 0}
+
+    def restore_snapshot(self, n=1):
+        """撤销最近 n 次工具写/改（LIFO），不重载引擎。"""
+        try:
+            import snapshot
+            result = snapshot.restore(self.workdir, n)
+            return {"ok": True, "lines": result}
+        except Exception as e:
+            return {"ok": False, "msg": f"{type(e).__name__}: {e}"}
+
+    def run_timeline(self):
+        """GUI「轨迹」面板：按时间展开每轮模型调用与工具调用（耗时条 + token）。
+
+        数据来自 steps.jsonl：turn 事件由引擎每轮记录（耗时/输入输出/缓存命中），
+        tool 事件原本就有耗时与成败——两者拼起来才能回答"时间花在哪、哪步重试"。"""
+        def _iv(v):
+            try:
+                return int(v or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        f = Path(self.workdir) / config.LOG_DIR / "steps.jsonl"
+        rows = []
+        if f.exists():
+            try:
+                lines = f.read_text(encoding="utf-8").splitlines()[-800:]
+            except OSError:
+                lines = []
+            for line in lines:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                kind = rec.get("kind")
+                if kind == "turn":
+                    rows.append({"kind": "turn", "time": rec.get("time", ""),
+                                 "agent": rec.get("agent", ""),
+                                 "run_id": rec.get("run_id", ""),
+                                 "ms": _iv(rec.get("ms")),
+                                 "tokens_in": _iv(rec.get("prompt_tokens")),
+                                 "tokens_out": _iv(rec.get("completion_tokens")),
+                                 "cached": _iv(rec.get("cached_tokens")),
+                                 "tools": _iv(rec.get("tool_calls"))})
+                elif kind == "tool":
+                    rows.append({"kind": "tool", "time": rec.get("time", ""),
+                                 "agent": rec.get("agent", ""),
+                                 "run_id": rec.get("run_id", ""),
+                                 "tool": rec.get("tool", ""),
+                                 "ms": _iv(rec.get("ms")),
+                                 "ok": bool(rec.get("ok")),
+                                 "chars": _iv(rec.get("out_chars"))})
+                elif kind == "plan_blocked":
+                    rows.append({"kind": "blocked", "time": rec.get("time", ""),
+                                 "agent": rec.get("agent", ""),
+                                 "run_id": rec.get("run_id", ""), "ms": 0,
+                                 "step": _iv(rec.get("step")),
+                                 "reason": rec.get("reason", "")})
+                elif kind == "run_end":
+                    rows.append({"kind": "run_end", "time": rec.get("time", ""),
+                                 "agent": rec.get("agent", ""),
+                                 "run_id": rec.get("run_id", ""),
+                                 "ms": _iv(rec.get("wall_ms")),
+                                 "tokens_in": _iv(rec.get("tokens_in")),
+                                 "tokens_out": _iv(rec.get("tokens_out")),
+                                 "status": rec.get("status", ""),
+                                 "turns": _iv(rec.get("turns"))})
+        return rows[-200:]
+
+    def list_services(self):
+        """后台服务面板：读引擎写的 .jm/services.json（只读展示，清理靠引擎 Job）。
+
+        engine_pid 与当前活动引擎不一致 → 记录来自已退出/崩溃的旧引擎（可能失效）。"""
+        f = Path(self.workdir) / ".jm" / "services.json"
+        ap = self.sessions.get(self.active) if self.active else None
+        live_pid = ap.proc.pid if (ap and ap.proc and ap.proc.poll() is None) else None
+        if not f.exists():
+            return {"services": [], "running": bool(live_pid), "stale": False}
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"services": [], "running": bool(live_pid), "stale": True}
+        services = data.get("services") or []
+        stale = bool(services) and (live_pid is None
+                                    or data.get("engine_pid") != live_pid)
+        return {"services": services, "running": bool(live_pid), "stale": stale}
 
     # ---- 版本与更新 ----
     def version(self):
@@ -845,7 +1099,7 @@ HTML = """<!DOCTYPE html>
   #jump .dotp { width:8px; height:8px; border-radius:50%; background:var(--acc); }
   #activity { color:var(--acc); font-size:12px; min-width:120px;
               font-variant-numeric:tabular-nums; }
-  #thinkbox { display:none; background:#fbfbfc; border-bottom:1px solid var(--line);
+  #thinkbox { display:none; background:#fbfbfc; border-top:1px solid var(--line);
               padding:6px 14px; font:11.5px/1.6 Consolas,monospace; color:var(--dim);
               max-height:140px; overflow-y:auto; white-space:pre-wrap; }
   #thinkbox .tlabel { color:var(--acc); font-weight:600; }
@@ -855,6 +1109,8 @@ HTML = """<!DOCTYPE html>
   #planbox .plan-step { padding:1px 0; color:var(--dim); }
   #planbox .plan-step.in_progress { color:var(--acc); font-weight:600; }
   #planbox .plan-step.completed { color:var(--ok); }
+  #planbox .plan-step.blocked { color:#cf222e; font-weight:600; }
+  #planbox .plan-note { color:#cf222e; margin-top:4px; }
   #planbox .plan-actions { display:flex; gap:8px; margin-top:8px; }
   #planbox .plan-actions button { border-color:var(--acc); color:var(--acc); }
   #log { flex:1; overflow-y:auto; padding:14px 16px; font:12.5px/1.7 Consolas,monospace;
@@ -867,6 +1123,7 @@ HTML = """<!DOCTYPE html>
   #log .t-result { color:var(--dim); }
   #log .t-user { color:var(--acc); font-weight:600; }
   #log .t-assist { color:var(--fg); }
+  #log .t-done { color:var(--ok); text-align:center; font-size:12px; padding:6px 0; }
   #log .toolcall { margin:1px 0; }
   #log .toolcall summary { color:var(--dim); cursor:pointer; list-style:none;
                            font-size:12px; padding:1px 0; }
@@ -948,6 +1205,47 @@ HTML = """<!DOCTYPE html>
   .chg pre { margin:6px 0 0; background:var(--bg); padding:6px 8px; border-radius:6px;
              font:11px/1.5 Consolas,monospace; white-space:pre-wrap; word-break:break-all;
              max-height:160px; overflow-y:auto; }
+  #tl { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
+        z-index:50; align-items:center; justify-content:center; }
+  #tl .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+              width:720px; max-height:82vh; overflow-y:auto; padding:16px 18px; }
+  .tl-sum { display:flex; gap:16px; flex-wrap:wrap; color:var(--dim); font-size:12px;
+            margin-bottom:10px; }
+  .tl-sum b { color:var(--fg); }
+  .tl-row { display:flex; align-items:center; gap:8px; font-size:11.5px;
+            padding:2px 0; font-family:Consolas,monospace; }
+  .tl-row .tm { color:var(--dim); flex:none; width:52px; }
+  .tl-row .lb { flex:none; width:210px; overflow:hidden; text-overflow:ellipsis;
+                white-space:nowrap; color:var(--fg); }
+  .tl-row .barwrap { flex:1; height:9px; background:var(--bg); border-radius:4px;
+                     overflow:hidden; min-width:60px; }
+  .tl-row .bar { height:100%; border-radius:4px; background:var(--acc); }
+  .tl-row.tool .bar { background:#8a94a6; }
+  .tl-row.tool.bad .bar { background:#cf222e; }
+  .tl-row.blocked .bar { background:#cf222e; }
+  .tl-row .ms { color:var(--dim); flex:none; width:70px; text-align:right; }
+  .tl-row .tk { color:var(--dim); flex:none; width:150px; text-align:right; }
+  .tl-row.bad .lb { color:#cf222e; }
+  .tl-row.end { border-top:1px dashed var(--line); margin-top:6px; padding-top:6px;
+                color:var(--dim); font-family:inherit; }
+  #tlsvc { border:1px solid var(--line); border-radius:8px; padding:6px 8px;
+           margin-bottom:8px; font-size:11.5px; }
+  #tlsvc .svc-h { color:var(--fg); font-weight:600; margin-bottom:4px; }
+  #tlsvc .svc { color:var(--dim); font-family:Consolas,monospace; padding:1px 0;
+                white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #tlsvc .svc b { color:var(--acc); font-weight:600; }
+  #undo { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
+          z-index:50; align-items:center; justify-content:center; }
+  #undo .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+                width:600px; max-height:80vh; overflow-y:auto; padding:16px 18px; }
+  #undo .snap { display:flex; align-items:center; gap:8px; padding:6px 8px;
+                border:1px solid var(--line); border-radius:6px; margin-bottom:6px;
+                font-size:12px; font-family:Consolas,monospace; }
+  #undo .snap .s-tm { color:var(--dim); flex:none; width:100px; }
+  #undo .snap .s-p { color:var(--fg); flex:1; overflow:hidden; text-overflow:ellipsis;
+                      white-space:nowrap; }
+  #undo .snap .s-kind { color:var(--dim); flex:none; }
+  #undo .snap:hover { background:var(--hover); }
 </style></head><body>
 <header>
   <b>jm · 编码智能体</b><span class="v" id="ver"></span>
@@ -971,14 +1269,14 @@ HTML = """<!DOCTYPE html>
   </div>
   <div id="chat">
     <div id="planbox"></div>
-    <div id="thinkbox"></div>
     <div style="position:relative; flex:1; display:flex; overflow:hidden;">
     <div id="log"></div>
     <div id="jump" onclick="jumpToLast()" title="回到我上一条消息">
       <span class="dotp"></span>上一条消息
     </div>
   </div>
-    <div id="approve"><span>⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
+    <div id="thinkbox"></div>
+    <div id="approve"><span id="approveMsg">⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）</span>
       <button class="y" onclick="answer('y')">批准</button>
       <button class="n" onclick="answer('n')">拒绝</button></div>
     <div id="imgs"></div>
@@ -994,12 +1292,29 @@ HTML = """<!DOCTYPE html>
       <textarea id="input" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
       <button onclick="reviewChanges()" title="独立审查者复核最近改动（约1-2分钟）">审查</button>
       <button onclick="showChanges()" title="查看文件改动（人工复核）">改动</button>
+      <button onclick="showTimeline()" title="执行轨迹：每轮模型/工具调用的耗时与 token">轨迹</button>
+      <button onclick="showUndo()" title="回滚：撤销工具的文件改动（LIFO 快照）">回滚</button>
       <button onclick="copyLog()" title="复制全部输出">复制</button>
       <button onclick="document.getElementById('imgfile').click()" title="附加图片（≤4MB，最多4张）">📷</button>
       <input type="file" id="imgfile" accept="image/*" multiple style="display:none">
       <button onclick="stopAll()">停止</button>
       <button onclick="send()">发送</button>
     </div>
+  </div>
+</div>
+<div id="undo">
+  <div class="card">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <h3>回滚（撤销工具改动，LIFO 快照）</h3>
+      <button class="closebtn" onclick="closeUndo()" title="关闭（Esc）">✕ 关闭</button>
+    </div>
+    <div class="hint">每次写/改文件前自动快照。选择一行回滚到该状态之前；多选则从最早到最新逐条撤销。</div>
+    <div style="margin-bottom:8px;">
+      <button onclick="undoSnap(1)" style="border-color:var(--acc);color:var(--acc);">撤销最近 1 次</button>
+      <button onclick="undoSnap(3)" style="border-color:#cf222e;color:#cf222e;">撤销最近 3 次</button>
+      <button onclick="undoSnap(5)">撤销最近 5 次</button>
+    </div>
+    <div id="snlist"></div>
   </div>
 </div>
 <div id="chgs">
@@ -1010,6 +1325,18 @@ HTML = """<!DOCTYPE html>
     </div>
     <div class="hint">列出手动复核所需的最近改动。回滚用 <b>python agent.py --undo</b>。</div>
     <div id="chglist"></div>
+  </div>
+</div>
+<div id="tl">
+  <div class="card">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+      <h3>执行轨迹（最近一次任务的逐轮耗时与 token）</h3>
+      <button class="closebtn" onclick="closeTimeline()" title="关闭（Esc）">✕ 关闭</button>
+    </div>
+    <div class="hint">蓝色=模型调用，灰色=工具调用，红色=失败/阻塞。条形长度按耗时等比缩放；输入 token 含整段上下文，缓存命中越多越省。</div>
+    <div id="tlsvc"></div>
+    <div id="tlsum" class="tl-sum"></div>
+    <div id="tllist"></div>
   </div>
 </div>
 <div id="modal">
@@ -1042,8 +1369,9 @@ HTML = """<!DOCTYPE html>
       </div>
       <div id="f_sugs" style="display:none;"></div>
       <datalist id="f_models_list"></datalist>
-      <label>规划模型（可选，总代理/规划用，如 deepseek-reasoner）</label>
-      <input id="f_planner" placeholder="留空则与模型一致">
+      <label>规划模型（可选，留空则与模型一致）</label>
+      <input id="f_planner" list="f_models_list2" placeholder="例: deepseek-reasoner">
+      <datalist id="f_models_list2"></datalist>
       <div class="err" id="f_err"></div>
       <div class="row">
         <button onclick="hideForm()">取消</button>
@@ -1075,23 +1403,59 @@ const PREVIEW = 5;
 const log = document.getElementById('log');
 log.addEventListener('scroll', function(){
   stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  if(stick) unseenAssistant = false;
   refreshJump();
 });
 function refreshJump(){
   const j = document.getElementById('jump');
-  j.style.display = (!stick && lastUserEl) ? 'flex' : 'none';
+  j.style.display = (!stick && (lastUserEl || unseenAssistant)) ? 'flex' : 'none';
+  j.title = unseenAssistant ? '有新输出，点击跳到最新' : '回到我上一条消息';
+  if(j.lastChild) j.lastChild.nodeValue = unseenAssistant ? '有新输出，点击查看' : '上一条消息';
 }
 function jumpToLast(){
+  if(unseenAssistant){
+    unseenAssistant = false;
+    stick = true;
+    log.scrollTop = log.scrollHeight;
+    refreshJump();
+    return;
+  }
   stick = false;
   if(lastUserEl) lastUserEl.scrollIntoView({block: 'start'});
   refreshJump();
 }
 let lastUserEl = null;
+let unseenAssistant = false;                     // 新输出到达但用户没在底部
+let doneAt = 0;                                  // 最近一次"本轮完成"时间（状态栏提示）
 let streamEl = null;                             // 当前流式增量块（打字机）
 const DELTA = '@@PI-DELTA@@';
 const TOOL = '@@PI-TOOL@@';
 const STATUS = '@@PI-STATUS@@';
 const THINK = '@@PI-THINK@@';
+let pendingDiff = null;                           // 最近收到的 diff（待审批时渲染）
+function showDiffCard(data, container){
+  const card = document.createElement('div');
+  card.className = 'chg';
+  card.style.margin = '4px 0 6px 0';
+  card.style.borderLeft = '3px solid var(--acc)';
+  const det = document.createElement('details');
+  det.open = true;                              // 默认展开，用户看完可折叠
+  det.style.padding = '6px 10px';
+  const sum = document.createElement('summary');
+  sum.style.cursor = 'pointer';
+  sum.style.outline = 'none';
+  sum.style.fontSize = '12px';
+  sum.innerHTML = '<b></b> <small></small>';
+  sum.querySelector('b').textContent = data.file;
+  sum.querySelector('small').textContent = '+' + data.added + '/' + '-' + data.deleted;
+  det.appendChild(sum);
+  const pre = document.createElement('pre');
+  pre.className = 'diff';
+  renderDiffLines(pre, data.preview || '');
+  det.appendChild(pre);
+  card.appendChild(det);
+  container.appendChild(card);
+}
 function handleLine(l){
   // 引擎提示符（"任务> "）在管道模式无回显换行，协议行可能挂在它后面 → 先剥离
   l = l.replace(/^\s*任务>\s?/, '');
@@ -1101,7 +1465,7 @@ function handleLine(l){
   if(di >= 0 && (ti < 0 || di < ti)){
     let chunk = '';
     try { chunk = JSON.parse(l.slice(di + DELTA.length)); } catch(e) { return; }
-    hideThink(); activityStart('正在输出');
+    hideThink(); activityStart('正在输出', false);
     if(!streamEl){
       streamEl = document.createElement('div');
       streamEl.className = 'stream';
@@ -1115,19 +1479,28 @@ function handleLine(l){
   if(l.indexOf('@@PI-STATUS@@') >= 0){
     let st = null;
     try { st = JSON.parse(l.slice(l.indexOf(STATUS) + STATUS.length)); } catch(e) { return; }
-    if(st.state === 'thinking'){ activityStart('正在思考'); }
-    else if(st.state === 'idle'){ activityStop(); hideThink(); }
+    if(st.state === 'thinking'){ activityStart('正在思考', true); }
+    else if(st.state === 'idle'){
+      activityStop(); hideThink();
+      doneAt = Date.now();
+      const d = document.createElement('div');
+      d.className = 't-done';
+      d.textContent = '── 本轮完成 ──';
+      log.appendChild(d);
+      if(stick) log.scrollTop = log.scrollHeight;
+      refreshJump();
+    }
     return;
   }
   if(l.indexOf('@@PI-THINK@@') >= 0){
-    activityStart('正在思考');
+    activityStart('正在思考', false);
     try { showThink(JSON.parse(l.slice(l.indexOf(THINK) + THINK.length))); } catch(e) {}
     return;
   }
   if(ti >= 0){
     let ev = null;
     try { ev = JSON.parse(l.slice(ti + TOOL.length)); } catch(e) { return; }
-    activityStart('执行 ' + ev.tool);
+    activityStart('执行 ' + ev.tool, true);
     hideThink();
     const det = document.createElement('details');
     det.className = 'toolcall';
@@ -1142,6 +1515,16 @@ function handleLine(l){
     log.appendChild(det);
     return;
   }
+  const df = l.indexOf('@@PI-DIFF@@');
+  if(df >= 0){
+    try {
+      pendingDiff = JSON.parse(l.slice(df + 11));
+      // 把 diff 卡片直接渲染到聊天日志里（Codex 风格）
+      showDiffCard(pendingDiff, log);
+      if(stick) log.scrollTop = log.scrollHeight;
+    } catch(e){}
+    return;
+  }
   const d = document.createElement('div');
   if(l.indexOf('> ') === 0){ d.className = 'in'; lastUserEl = d; }
   else if(l.indexOf('[调用]') === 0) d.className = 't-call';
@@ -1152,20 +1535,34 @@ function handleLine(l){
 }
 function add(lines){
   if(!lines.length) return;
-  for(const l of lines) handleLine(l);
+  for(const l of lines){
+    try { handleLine(l); }
+    catch(e) {
+      window.__jsErrors.push('handleLine: ' + (e && e.message ? e.message : e));
+    }
+  }
   if(stick) log.scrollTop = log.scrollHeight;
 }
 const SPIN = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
 let actTimer = null, actLabel = '', actStart = 0, actSpin = 0, thinkText = '';
-function activityStart(label){
+let lastLineAt = Date.now(), isRunning = false, pollFails = 0;
+function activityStart(label, reset){
   actLabel = label;
-  if(!actStart) actStart = Date.now();
+  if(reset || !actStart) actStart = Date.now();
   renderActivity();
   if(!actTimer) actTimer = setInterval(renderActivity, 110);
 }
 function renderActivity(){
   const el = document.getElementById('activity');
   if(!actStart){ el.textContent = ''; return; }
+  // 引擎还活着、但长时间没有任何输出：明确提示，而不是一直"等待模型"
+  if(isRunning && Date.now() - lastLineAt > 90000){
+    const idle = Math.floor((Date.now() - lastLineAt) / 1000);
+    const what = actLabel && actLabel !== '启动中…' ? actLabel : '引擎';
+    el.textContent = '⚠ ' + what + ' 已 ' + idle +
+      's 无输出（工具或模型可能仍在运行；可点停止）';
+    return;
+  }
   actSpin = (actSpin + 1) % SPIN.length;
   const secs = Math.floor((Date.now() - actStart) / 1000);
   el.textContent = SPIN[actSpin] + ' ' + actLabel + (secs >= 1 ? ' ' + secs + 's' : '');
@@ -1193,16 +1590,43 @@ function hideThink(){
 }
 function setStatus(r){
   const s = document.getElementById('status');
-  s.textContent = awaiting ? '待审批' : (r ? '运行中' : '空闲');
+  if(awaiting) s.textContent = '待审批';
+  else if(r) s.textContent = '运行中';
+  else if(doneAt && Date.now() - doneAt < 60000) s.textContent = '空闲 · 本轮完成';
+  else s.textContent = '空闲';
   s.className = r ? 'run' : '';
 }
 async function tick(){
   try {
     const r = await pywebview.api.poll();
-    awaiting = r.awaiting; add(r.lines); setStatus(r.running);
+    awaiting = r.awaiting; isRunning = !!r.running;
+    if(r.lines && r.lines.length){
+      lastLineAt = Date.now();
+      if(!stick) unseenAssistant = true;     // 用户没在底部 → 提示有新输出
+    }
+    add(r.lines); setStatus(r.running);
+    // 引擎已退出（点停止 / 崩溃）：不会再有 idle 信号，必须在这里复位，
+    // 否则最后一次 thinking 会让指示器永远转下去（用户看到"已退出却还在思考"）。
+    if(!r.running){ activityStop(); hideThink(); }
     document.getElementById('approve').style.display = r.awaiting ? 'flex' : 'none';
+    if(r.awaiting && pendingDiff){
+      document.getElementById('approveMsg').textContent =
+        '⚠ ' + pendingDiff.file + '（+' + pendingDiff.added + '/' + pendingDiff.deleted + '），确认修改？';
+    } else if(!r.awaiting){
+      pendingDiff = null;
+      document.getElementById('approveMsg').textContent =
+        '⚠ 引擎在等待操作审批（危险命令 / 测试文件 / 依赖变更）';
+    }
     refreshJump();
-  } catch(e) {}
+    pollFails = 0;
+  } catch(e) {
+    pollFails += 1;
+    if(pollFails === 3){
+      const msg = e && e.message ? e.message : String(e);
+      window.__jsErrors.push('poll: ' + msg);
+      add(['[界面轮询失败] ' + msg + '（自动重试中；若持续请重启程序）']);
+    }
+  }
 }
 let pendingImages = [];
 function addImages(files){
@@ -1232,13 +1656,44 @@ async function send(){
   const t = document.getElementById('input');
   const text = t.value.trim();
   if(!text && !pendingImages.length) return;
-  stick = true; streamEl = null;
-  if(!awaiting){ await pywebview.api.ensure(); }
+  stick = true; streamEl = null; unseenAssistant = false; doneAt = 0;
   const imgs = pendingImages.slice();
+  // 审批等待中：直接输入 y/n 走审批通道，不当作新任务
+  if(awaiting && /^(y|yes|n|no)$/i.test(text) && !imgs.length){
+    pendingDiff = null;
+    await pywebview.api.answer(text.toLowerCase().charAt(0));
+    t.value = '';
+    document.getElementById('approve').style.display = 'none';
+    awaiting = false;
+    return;
+  }
+  const wasBusy = !!actStart;
+  lastLineAt = Date.now();
+  try {
+    if(!awaiting){ await pywebview.api.ensure(); }
+    const r = await pywebview.api.send(text, JSON.stringify(imgs));
+    if(!r || !r.ok){
+      t.value = text;                       // 发送失败不能静默丢输入
+      pendingImages = imgs; renderImgs();
+      activityStop(); setStatus(false);
+      add(['[发送失败] ' + ((r && r.msg) || '引擎未运行，请稍后重试')]);
+      return;
+    }
+  } catch(e) {
+    t.value = text;
+    pendingImages = imgs; renderImgs();
+    activityStop(); setStatus(false);
+    add(['[发送失败] ' + (e && e.message ? e.message : String(e))]);
+    return;
+  }
   pendingImages = []; renderImgs();
-  activityStart('已发送，等待模型');
-  await pywebview.api.send(text, JSON.stringify(imgs));
-  t.value = ''; tick();
+  t.value = '';
+  activityStart(wasBusy ? '已追加指令，等待当前步骤结束' : '启动中…', true);
+  if(wasBusy){
+    const head = (text || '（图片）').split(String.fromCharCode(10))[0].slice(0, 60);
+    add(['[已加入当前任务] ' + head + '（当前步骤结束后处理）']);
+  }
+  tick();
 }
 async function answer(c){ await pywebview.api.answer(c); }
 async function pick(){
@@ -1338,9 +1793,15 @@ function closeChanges(){
 }
 function anyOverlayOpen(){
   return document.getElementById('modal').style.display === 'flex' ||
-         document.getElementById('chgs').style.display === 'flex';
+         document.getElementById('chgs').style.display === 'flex' ||
+         document.getElementById('tl').style.display === 'flex' ||
+         document.getElementById('undo').style.display === 'flex';
 }
 function closeTopOverlay(){
+  const und = document.getElementById('undo');
+  if(und.style.display === 'flex'){ closeUndo(); return; }
+  const tl = document.getElementById('tl');
+  if(tl.style.display === 'flex'){ closeTimeline(); return; }
   const chg = document.getElementById('chgs');
   if(chg.style.display === 'flex'){ closeChanges(); return; }
   if(document.getElementById('modal').style.display === 'flex') closeSettings();
@@ -1352,6 +1813,14 @@ if(_chgsEl) _chgsEl.addEventListener('click', function(e){
 const _modal = document.getElementById('modal');
 if(_modal) _modal.addEventListener('click', function(e){
   if(e.target === this) closeSettings();          // 只在点到遮罩本身时关闭
+});
+const _tlEl = document.getElementById('tl');
+if(_tlEl) _tlEl.addEventListener('click', function(e){
+  if(e.target === this) closeTimeline();
+});
+const _undoEl = document.getElementById('undo');
+if(_undoEl) _undoEl.addEventListener('click', function(e){
+  if(e.target === this) closeUndo();
 });
 document.addEventListener('keydown', function(e){
   if(e.key === 'Escape' && anyOverlayOpen()) closeTopOverlay();
@@ -1380,7 +1849,7 @@ async function renderProvs(){
 }
 function showForm(index, p){
   document.getElementById('form').style.display = 'block';
-  document.getElementById('f_index').value = index;
+  document.getElementById('f_index').value = (p ? index : '');
   document.getElementById('f_name').value = p ? p.name : '';
   document.getElementById('f_url').value = p ? p.base_url : '';
   document.getElementById('f_key').value = p ? p.api_key : '';
@@ -1422,13 +1891,17 @@ async function fetchModels(){
   }
   for(const m of r.models){
     const o = document.createElement('option'); o.value = m; dl.appendChild(o);
+    const o2 = document.createElement('option'); o2.value = m;
+    document.getElementById('f_models_list2').appendChild(o2);
   }
   // 自定义建议列表：不依赖原生 datalist 弹层（WebView2 下偶发不显示）
+  // 点击后同时填入模型和规划模型两个字段
   for(const m of r.models){
     const it = document.createElement('div');
     it.className = 'sug'; it.textContent = m;
     it.onclick = function(){
       document.getElementById('f_model').value = m;
+      document.getElementById('f_planner').value = m;
       sugs.style.display = 'none';
     };
     sugs.appendChild(it);
@@ -1524,7 +1997,8 @@ async function refreshPlan(){
   const head = document.createElement('div');
   head.className = 'plan-head';
   head.textContent = '计划 ' + r.done + '/' + r.total +
-    (r.complete ? '（已完成）' : '') + (p.approved ? ' · 已批准' : '');
+    (r.complete ? '（已完成）' : '') + (p.approved ? ' · 已批准' : '') +
+    (r.blocked ? ' · 需要人工介入' : '');
   box.appendChild(head);
   const ul = document.createElement('div');
   ul.className = 'plan-steps';
@@ -1532,11 +2006,27 @@ async function refreshPlan(){
     const d = document.createElement('div');
     d.className = 'plan-step ' + s.status;
     d.textContent = (s.status === 'completed' ? '☑ ' :
-                     s.status === 'in_progress' ? '◐ ' : '☐ ') + s.id + '. ' + s.step;
+                     s.status === 'in_progress' ? '◐ ' :
+                     s.status === 'blocked' ? '⛔ ' : '☐ ') + s.id + '. ' + s.step +
+                     (s.status === 'blocked' && s.reason ? '（阻塞: ' + s.reason + '）' : '');
     ul.appendChild(d);
   }
   box.appendChild(ul);
-  if(!r.complete && !p.approved){
+  if(r.blocked){
+    const note = document.createElement('div');
+    note.className = 'plan-note';
+    const b = (r.blocked_steps && r.blocked_steps.length) ? r.blocked_steps[0] : null;
+    note.textContent = '需要人工介入' + (b ? '：第 ' + b.id + ' 步「' + b.step + '」' +
+      (b.reason ? ' — ' + b.reason : '') : '') + '。处理后让智能体继续，或继续规划调整步骤。';
+    box.appendChild(note);
+    const bar = document.createElement('div');
+    bar.className = 'plan-actions';
+    const b3 = document.createElement('button');
+    b3.textContent = '继续规划';
+    b3.onclick = function(){ box.style.display = 'none'; };
+    bar.appendChild(b3);
+    box.appendChild(bar);
+  } else if(!r.complete && !p.approved){
     const bar = document.createElement('div');
     bar.className = 'plan-actions';
     const b1 = document.createElement('button');
@@ -1563,23 +2053,220 @@ async function approvePlan(mode){
   await pywebview.api.send('按已批准的计划开始实施。完成一步就用 update_plan 更新状态。');
   refreshActive(); refreshPlan(); tick();
 }
+async function showUndo(){
+  const r = await pywebview.api.list_snapshots();
+  const box = document.getElementById('snlist'); box.innerHTML = '';
+  const list = r.snapshots || [];
+  box.appendChild(document.createTextNode('共 ' + r.total + ' 个快照' +
+    (list.length < r.total ? '（仅显示最近 ' + list.length + '）' : '')));
+  if(!list.length){
+    box.innerHTML += '<div class="hint" style="margin-top:6px;">还没有快照——开始编辑文件后自动生成。</div>';
+  }
+  box.appendChild(document.createElement('div'));
+  for(const s of list){
+    const d = document.createElement('div'); d.className = 'snap';
+    d.innerHTML = '<span class="s-tm"></span><span class="s-p"></span><span class="s-kind"></span>';
+    d.querySelector('.s-tm').textContent = s.time.slice(11, 19);
+    d.querySelector('.s-p').textContent = s.file;
+    d.querySelector('.s-kind').textContent = s.is_new ? '新建' : (s.kind === 'dir' ? '目录' : '文件');
+    d.onclick = async function(){
+      if(!confirm('回滚到该快照之前的状态，并撤销其后所有改动？')) return;
+      const idx = list.indexOf(s);
+      const n = list.length - idx;
+      await undoSnap(n);
+    };
+    box.appendChild(d);
+  }
+  document.getElementById('undo').style.display = 'flex';
+}
+
+function closeUndo(){
+  document.getElementById('undo').style.display = 'none';
+}
+
+async function undoSnap(n){
+  n = parseInt(n) || 1;
+  if(!confirm('撤销最近 ' + n + ' 次工具改动？文件会回到之前的版本。')) return;
+  add(['[回滚中] 正在撤销最近 ' + n + ' 次改动…']);
+  const r = await pywebview.api.restore_snapshot(n);
+  if(r.ok){
+    add((r.lines || ['[完成]']).map(function(l){ return '[回滚] ' + l; }));
+  } else {
+    add(['[回滚失败] ' + r.msg]);
+  }
+  await showUndo();
+  refreshPlan();
+}
+
 async function showChanges(){
   const list = await pywebview.api.run_changes();
   const box = document.getElementById('chglist'); box.innerHTML = '';
   if(!list.length){
     box.innerHTML = '<div class="hint">还没有文件改动记录。</div>';
+    document.getElementById('chgs').style.display = 'flex';
+    return;
   }
+  const hd = document.createElement('div');
+  hd.className = 'ph';
+  hd.innerHTML = '<b>' + list.length + ' 处改动</b><small>点击可复制 diff 文本</small>';
+  box.appendChild(hd);
+  const sr = document.createElement('div');
+  sr.className = 'plan-actions';
+  const rb = document.createElement('button');
+  rb.textContent = '回滚面板';
+  rb.onclick = function(){ closeChanges(); showUndo(); };
+  sr.appendChild(rb);
+  box.appendChild(sr);
   for(const e of list){
     const d = document.createElement('div'); d.className = 'chg';
     d.innerHTML = '<div class="ph"><b></b><small></small></div><pre></pre>';
     d.querySelector('b').textContent = e.path;
     d.querySelector('small').textContent = e.agent;
-    const pre = d.querySelector('pre');
-    pre.className = 'diff';
-    renderDiffLines(pre, e.diff || '（无 diff）');
+    const pre = d.querySelector('pre'); pre.className = 'diff';
+    // 点击 diff 直接复制
+    const diffText = e.diff || '（无 diff）';
+    renderDiffLines(pre, diffText);
+    pre.title = '点击复制 diff';
+    pre.onclick = function(){
+      navigator.clipboard.writeText(
+        'diff ' + e.path + String.fromCharCode(10) + diffText
+      ).then(function(){
+        pre.title = '已复制';
+        setTimeout(function(){ pre.title = '点击复制 diff'; }, 1500);
+      });
+    };
     box.appendChild(d);
   }
   document.getElementById('chgs').style.display = 'flex';
+}
+function fmtTok(n){
+  n = n || 0;
+  if(n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+  if(n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  return String(n);
+}
+function fmtMs(ms){
+  ms = ms || 0;
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms';
+}
+async function showTimeline(){
+  const rows = await pywebview.api.run_timeline();
+  const svc = await pywebview.api.list_services();
+  renderServices(svc);
+  const box = document.getElementById('tllist');
+  const sum = document.getElementById('tlsum');
+  box.innerHTML = ''; sum.innerHTML = '';
+  if(!rows || !rows.length){
+    box.innerHTML = '<div class="hint">还没有执行记录——跑一个任务后再看。</div>';
+    document.getElementById('tl').style.display = 'flex';
+    return;
+  }
+  let last = null;
+  for(const r of rows){ if(r.kind === 'run_end') last = r; }
+  const run = last
+    ? rows.filter(function(r){ return !r.run_id || r.run_id === last.run_id; })
+    : rows;
+  let maxMs = 1, turns = 0, tools = 0, bad = 0;
+  for(const r of run){
+    if(r.kind === 'turn') turns++;
+    if(r.kind === 'tool'){ tools++; if(!r.ok) bad++; }
+    if((r.ms || 0) > maxMs) maxMs = r.ms;
+  }
+  function chip(label, value){
+    const d = document.createElement('span');
+    d.innerHTML = label + ' <b></b>';
+    d.querySelector('b').textContent = value;
+    sum.appendChild(d);
+  }
+  chip('总耗时', fmtMs(last ? last.ms : 0));
+  chip('模型调用', turns + ' 次');
+  chip('工具调用', tools + ' 次' + (bad ? '（失败 ' + bad + '）' : ''));
+  chip('输入', fmtTok(last ? last.tokens_in : 0) + ' token');
+  chip('输出', fmtTok(last ? last.tokens_out : 0) + ' token');
+  let seq = 0;
+  for(const r of run){
+    if(r.kind === 'run_end'){
+      const d = document.createElement('div');
+      d.className = 'tl-row end';
+      d.textContent = '任务结束：' + (r.status || '?') + ' · ' + (r.turns || 0) +
+        ' 轮 · ' + fmtMs(r.ms) + ' · 共 ' + fmtTok(r.tokens_in) + ' in / ' +
+        fmtTok(r.tokens_out) + ' out';
+      box.appendChild(d);
+      continue;
+    }
+    const d = document.createElement('div');
+    d.className = 'tl-row ' + (r.kind === 'tool' ? 'tool' :
+                               (r.kind === 'blocked' ? 'blocked' : 'model'));
+    if(r.kind === 'tool' && !r.ok) d.className += ' bad';
+    const tm = document.createElement('span'); tm.className = 'tm';
+    tm.textContent = (r.time || '').length >= 19 ? r.time.slice(11, 19) : '';
+    const lb = document.createElement('span'); lb.className = 'lb';
+    if(r.kind === 'turn'){
+      seq++;
+      lb.textContent = '模型调用 #' + seq + (r.tools ? ' → ' + r.tools + ' 个工具' : '');
+    } else if(r.kind === 'tool'){
+      lb.textContent = (r.ok ? '' : '✗ ') + r.tool;
+    } else {
+      lb.textContent = '⛔ 计划阻塞（第 ' + r.step + ' 步）' +
+        (r.reason ? ': ' + r.reason : '');
+    }
+    const bw = document.createElement('span'); bw.className = 'barwrap';
+    const bar = document.createElement('span'); bar.className = 'bar';
+    bar.style.width = Math.max(2, Math.round((r.ms || 0) / maxMs * 100)) + '%';
+    bw.appendChild(bar);
+    const ms = document.createElement('span'); ms.className = 'ms';
+    ms.textContent = fmtMs(r.ms);
+    const tk = document.createElement('span'); tk.className = 'tk';
+    if(r.kind === 'turn'){
+      tk.textContent = fmtTok(r.tokens_in) + ' in / ' + fmtTok(r.tokens_out) + ' out';
+    } else if(r.kind === 'tool'){
+      tk.textContent = (r.chars || 0) + ' 字符';
+    }
+    d.appendChild(tm); d.appendChild(lb); d.appendChild(bw); d.appendChild(ms); d.appendChild(tk);
+    box.appendChild(d);
+  }
+  document.getElementById('tl').style.display = 'flex';
+}
+function renderServices(s){
+  const box = document.getElementById('tlsvc');
+  box.innerHTML = '';
+  const list = (s && s.services) || [];
+  const head = document.createElement('div');
+  head.className = 'svc-h';
+  head.textContent = '后台服务（' + list.length + '）' +
+    (s && s.stale ? ' · 记录已过期' : '');
+  box.appendChild(head);
+  if(!list.length){
+    const d = document.createElement('div');
+    d.className = 'svc';
+    d.textContent = '无。命令启动的后台进程会被引擎纳入管理，退出时自动清理。';
+    box.appendChild(d);
+    return;
+  }
+  if(s && s.stale){
+    const d = document.createElement('div');
+    d.className = 'svc';
+    d.textContent = list.some(function(x){ return x.kept; })
+      ? '其中标记「已保留」的服务在 jm 退出后仍在运行（PID 可能已变化，需手动停止）。'
+      : '这些记录来自已退出的引擎，进程可能已被系统清理。';
+    box.appendChild(d);
+  }
+  for(const it of list){
+    const d = document.createElement('div');
+    d.className = 'svc';
+    const n = document.createElement('b');
+    n.textContent = it.id + ' ';
+    d.appendChild(n);
+    d.appendChild(document.createTextNode(
+      'pid ' + ((it.pids || []).join(',') || '-') +
+      ((it.ports && it.ports.length) ? ' · 端口 ' + it.ports.join(',') : '') +
+      (it.kept ? ' · 已保留（退出后继续运行）' : '') +
+      ' · ' + (it.started || '') + ' · ' + (it.cmd || '')));
+    box.appendChild(d);
+  }
+}
+function closeTimeline(){
+  document.getElementById('tl').style.display = 'none';
 }
 async function checkUpdate(){
   const r = await pywebview.api.check_update();
@@ -1612,7 +2299,13 @@ log.addEventListener('keydown', function(e){
   }
 });
 function stopAll(){
-  pywebview.api.stop().then(function(){ add(['[已停止当前引擎进程树]']); });
+  pywebview.api.stop().then(function(){
+    awaiting = false;
+    activityStop(); hideThink(); setStatus(false);   // 进程没了就必须立刻复位
+    document.getElementById('approve').style.display = 'none';
+    add(['[已停止当前引擎进程树]']);
+    tick();
+  });
 }
 async function refreshProjects(){
   try { projects = await pywebview.api.list_projects(); } catch(e) { return; }
@@ -1641,11 +2334,18 @@ async function refreshProjects(){
       const shown = showAll.has(p.path) ? ss : ss.slice(0, PREVIEW);
       for(const s of shown){
         const it = document.createElement('div'); it.className = 's-item';
-        it.innerHTML = '<span class="t"></span><span class="r"></span>';
+        it.innerHTML = '<span class="t"></span><span class="r"></span>'
+          + '<span class="cx" title="删除此会话">✕</span>';
         it.children[0].textContent = s.title;
         it.children[1].textContent = s.rel;
         it.title = s.title + '（' + s.model + '）';
         it.onclick = function(){ loadSess(s.file); };
+        it.children[2].onclick = async function(ev){
+          ev.stopPropagation();
+          if(!confirm('删除该会话？')) return;
+          await pywebview.api.delete_session(s.file);
+          refreshProjects();
+        };
         box.appendChild(it);
       }
       if(ss.length > PREVIEW && !showAll.has(p.path)){
@@ -1653,6 +2353,18 @@ async function refreshProjects(){
         more.textContent = '展开其余 ' + (ss.length - PREVIEW) + ' 个会话';
         more.onclick = function(){ showAll.add(p.path); refreshProjects(); };
         box.appendChild(more);
+      }
+      if(ss.length > 0){
+        const clr = document.createElement('div'); clr.className = 'more';
+        clr.style.color = '#cf222e';
+        clr.textContent = '清除全部 ' + ss.length + ' 个会话';
+        clr.onclick = async function(){
+          if(!confirm('永久删除该项目全部 ' + ss.length + ' 个历史会话？不可恢复。')) return;
+          const r = await pywebview.api.delete_sessions();
+          add(['[会话清理] 已删除 ' + r.count + ' 个会话']);
+          refreshProjects();
+        };
+        box.appendChild(clr);
       }
       if(!ss.length){
         const it = document.createElement('div'); it.className = 's-item';

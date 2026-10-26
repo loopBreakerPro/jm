@@ -33,8 +33,32 @@ _exit_re = re.compile(r"exit_code=(-?\d+)")
 
 
 def estimate_size(messages) -> int:
-    """序列化字符数，作为上下文规模的近似（精确 token 依模型 tokenizer 而异，不值得依赖）。"""
+    """序列化字符数，作为上下文规模的近似（统计/审计用）。"""
     return len(json.dumps(messages, ensure_ascii=False))
+
+
+# CJK 及全角标点：中文语境下约 1 字 ≈ 1 token；其余字符按 3.5 字符/token 估算。
+_CJK_RANGES = ((0x2E80, 0x9FFF), (0xAC00, 0xD7AF), (0xF900, 0xFAFF),
+               (0xFF00, 0xFFEF), (0x3000, 0x303F))
+
+
+def _is_cjk(ch: str) -> bool:
+    o = ord(ch)
+    return any(lo <= o <= hi for lo, hi in _CJK_RANGES)
+
+
+def estimate_tokens(messages) -> int:
+    """无 API usage 时的 token 估算（宁多勿少），与真实窗口同单位比较。
+
+    旧实现用固定 24k **字符** 兜底，在 128k token 窗口下会把 4 万字符的
+    正常历史误判为“快满了”；这里改为估算 token，量级才对得上。"""
+    try:
+        text = json.dumps(messages, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(messages)
+    cjk = sum(1 for ch in text if _is_cjk(ch))
+    other = len(text) - cjk
+    return int(cjk + other / 3.5) + 8 * len(messages)
 
 
 def validate_structure(messages) -> None:
@@ -141,6 +165,9 @@ def _write_audit(name, messages, stats, protected_groups) -> None:
         encoding="utf-8")
     event = {"time": ts, "agent": name,
              "chars_before": stats["chars_before"], "chars_after": stats["chars_after"],
+             "tokens_before": stats.get("tokens_before"),
+             "tokens_after": stats.get("tokens_after"),
+             "target_tokens": stats.get("target_tokens"),
              "messages": stats["messages"], "folded_groups": stats["folded_groups"],
              "protected_groups": protected_groups, "keep_from": stats["keep_from"],
              "archive": fname}
@@ -171,33 +198,34 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None, for
 
     触发条件（"接近满即压缩"，留白自适应）：
     - force=True：跳过水位检查，立即压缩（API 报 prompt-too-long 后的自愈路径）；
-    - measured_tokens（上轮 API 实测 prompt_tokens）优先：超过
-      CONTEXT_TOKENS - adaptive_headroom(growth) 即触发；
-    - 无实测（首轮/后端不返回 usage）退回字符近似 COMPACT_HIGH 预热。
+    - measured_tokens（上轮 API 实测 prompt_tokens + 其后新增消息的估算）优先：
+      超过 CONTEXT_TOKENS - adaptive_headroom(growth) 即触发；
+    - 无实测（新任务首轮/后端不返回 usage）用 CJK 感知的 token 估算
+      （estimate_tokens）与真实窗口比较，而不是旧的固定字符水位。
 
     - 只改写 tool content，消息条数与 tool_call_id 配对不变；
     - 已带 COMPACT_MARK 的组直接跳过（幂等，不会反复压缩）；
     - 含审批/拒绝/越权记录的组整组保留，永不压缩；
-    - 折叠对象按"最大优先"贪心选择：同样的压缩量动最少的组，信息损失最小，
-      降到低水位附近即停；
+    - 折叠到窗口的 COMPACT_TARGET_RATIO（默认 35%）；缓存感知时新者优先，
+      否则最大优先；
     - 折叠发生前，原始消息归档到审计目录。
     返回 (新列表, 统计 dict 或 None)。
     """
+    current_tokens = (measured_tokens if measured_tokens is not None
+                      else estimate_tokens(messages))
     trigger = "forced" if force else None
+    target_tokens = 0 if force else int(
+        config.CONTEXT_TOKENS * config.COMPACT_TARGET_RATIO)
     if not force:
-        if measured_tokens is not None:
-            if measured_tokens <= config.CONTEXT_TOKENS - adaptive_headroom(growth):
-                return messages, None
-            trigger = "tokens"
-        elif estimate_size(messages) <= config.COMPACT_HIGH:
+        line = config.CONTEXT_TOKENS - adaptive_headroom(growth)
+        if current_tokens <= line:
             return messages, None
-        else:
-            trigger = "chars"
+        trigger = "tokens" if measured_tokens is not None else "estimate"
     size = estimate_size(messages)
     keep_from = _find_keep_boundary(messages)
     head, kept = messages[:keep_from], messages[keep_from:]
 
-    # 扫描 head 中的工具组：位置、可否折叠、体积
+    # 扫描 head 中的工具组：位置、可否折叠、体积（字符 + token 估算）
     groups, i = [], 0
     while i < len(head):
         msg = head[i]
@@ -208,25 +236,24 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None, for
             groups.append({
                 "start": i, "end": end, "tools": tools,
                 "foldable": bool(tools) and not already and not _has_protected(tools),
-                "size": sum(len(str(t.get("content", ""))) for t in tools)})
+                "size": sum(len(str(t.get("content", ""))) for t in tools),
+                "tokens": estimate_tokens(tools)})
             i = end
         else:
             i += 1
 
-    # 折叠选择：缓存感知时新者优先（保留更长的缓存前缀，命中 DeepSeek 上下文缓存）；
+    # 折叠选择：缓存感知时新者优先（保留更长的缓存前缀，命中上下文缓存）；
     # 否则最大优先（同样的压缩量动最少的组，信息损失最小）。
-    # force（上下文超限自愈）时忽略 COMPACT_LOW——API 已判定超限，字符水位不适用，
-    # 折掉全部可折叠组。
-    key = (lambda g: g["start"]) if (config.COMPACT_CACHE_AWARE and not force) \
-        else (lambda g: g["size"])
-    selected, projected = set(), size
-    must_fold = force or size > config.COMPACT_LOW
-    low_target = 0 if force else config.COMPACT_LOW
+    # force（上下文超限自愈）时忽略目标水位——API 已判定超限，折掉全部可折叠组。
+    cache_aware = bool(config.COMPACT_CACHE_AWARE and not force)
+    mode = "新者优先" if cache_aware else "最大优先"
+    key = (lambda g: g["start"]) if cache_aware else (lambda g: g["tokens"])
+    selected, projected = set(), current_tokens
     for g in sorted((g for g in groups if g["foldable"]), key=key, reverse=True):
-        if projected <= low_target and (selected or not must_fold):
+        if projected <= target_tokens and selected:
             break
         selected.add(g["start"])
-        projected -= max(0, g["size"] - 150 * len(g["tools"]))
+        projected -= max(0, g["tokens"] - 40 * len(g["tools"]))
 
     protected = sum(1 for g in groups if _has_protected(g["tools"]))
     by_start = {g["start"]: g for g in groups}
@@ -250,6 +277,9 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None, for
         i = g["end"]
     result = out + kept
     stats = {"chars_before": size, "chars_after": estimate_size(result),
+             "tokens_before": current_tokens,
+             "tokens_after": estimate_tokens(result),
+             "target_tokens": target_tokens,
              "messages": len(messages), "folded_groups": folded,
              "keep_from": keep_from, "trigger": trigger,
              "measured_tokens": measured_tokens,
@@ -257,8 +287,11 @@ def maybe_compact(messages, name="agent", measured_tokens=None, growth=None, for
     if folded:                  # 只有实际丢弃了细节才归档；幂等空跑不产生审计事件
         _write_audit(name, messages, stats, protected)
     if folded or protected:                    # 无事可做时不刷日志
-        print(f"  [{name}] 上下文压缩（触发: {trigger}"
-              f"{'，实测 ' + str(measured_tokens) + ' tokens，headroom ' + str(int(adaptive_headroom(growth))) if measured_tokens else ''}）: "
+        src = (f"实测 {measured_tokens} tokens" if measured_tokens is not None
+               else f"估算 {current_tokens} tokens")
+        print(f"  [{name}] 上下文压缩（触发: {trigger}，{src}，"
+              f"目标 ≤ {target_tokens} tokens，最近 {config.RECENT_TURNS} 轮完整保留）: "
               f"字符 {stats['chars_before']}->{stats['chars_after']}, "
-              f"折叠 {folded} 个工具组（最大优先）, 受保护 {protected} 组, 保留边界 idx={keep_from}")
+              f"折叠 {folded} 个工具组（{mode}）, 受保护 {protected} 组, "
+              f"保留边界 idx={keep_from}")
     return result, stats

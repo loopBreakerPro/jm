@@ -11,6 +11,8 @@ import pytest
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     monkeypatch.setattr("app.BASE_DIR", tmp_path)
+    monkeypatch.setattr("app._USER_DIR", tmp_path / "jm_config")
+    monkeypatch.setattr("app._OLD_SETTINGS", [])
     a = __import__("app").Api()
     a.workdir = tmp_path
     return a

@@ -100,8 +100,11 @@ def docker_env():
 
 
 def _run(cmd, timeout=60):
-    return subprocess.run(cmd, capture_output=True, text=True, env=docker_env(),
-                          encoding="utf-8", errors="replace", timeout=timeout)
+    kwargs = {"capture_output": True, "text": True, "env": docker_env(),
+              "encoding": "utf-8", "errors": "replace", "timeout": timeout}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return subprocess.run(cmd, **kwargs)
 
 
 def available():
@@ -209,7 +212,8 @@ def cleanup_when_done(proc, path) -> None:
 
 
 def build_run_command(project_dir, mode="agent", env_vars=None,
-                      memory="2g", cpus="2", pids=512, extra_args=None):
+                      memory="2g", cpus="2", pids=512, extra_args=None,
+                      engine_args=None):
     """构造 docker run 参数（纯函数，便于离线测试）。
 
     隔离要点：
@@ -217,7 +221,9 @@ def build_run_command(project_dir, mode="agent", env_vars=None,
       - 不挂 docker.sock → 容器里无法操作宿主的 Docker/数据库容器；
       - 只读根文件系统 + /tmp tmpfs（引擎只能写工作区）；
       - 内存/CPU/进程数上限；--rm 一次性，结束即销毁。
-    """
+
+    engine_args 追加在容器内命令之后（--plan/--read-only/--resume 等）；
+    extra_args 是 docker run 自身的选项。"""
     project_dir = Path(project_dir).resolve()
     name = f"jm-{uuid.uuid4().hex[:8]}"
     args = [
@@ -239,6 +245,7 @@ def build_run_command(project_dir, mode="agent", env_vars=None,
     if extra_args:
         args += list(extra_args)
     args += [IMAGE_TAG, "python", f"{CONTAINER_APP}/{mode}.py"]
+    args += list(engine_args or [])
     return args
 
 

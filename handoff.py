@@ -9,7 +9,11 @@
      （目标、已改动文件、被拒绝的操作、最后一段总结）——纯规则，永远有内容；
   2. 模型维护：提示词要求它在关键节点更新 .jm/handoff.md 的「失败方案及原因」
      等语义信息（它本来就在写总结，顺手即可）；
-  3. 注入：新会话/恢复时把最近一份 handoff 注入系统提示，接续上下文。
+  3. 自动摘录：任务正常结束时，把模型最终回答的前 300 字写进
+     .jm/handoff-notes.md 的标记块——纯规则、零额外调用，专门兜住
+     "为什么否决方案 B"这类规则拼装拿不到的自然语言结论；
+     标记块可重复替换，绝不覆盖用户/模型手写的其余内容；
+  4. 注入：新会话/恢复时把最近一份 handoff 注入系统提示，接续上下文。
 """
 import time
 from pathlib import Path
@@ -19,6 +23,10 @@ from redact import redact, strip_surrogates
 
 HANDOFF_REL = ".jm/handoff.md"
 LEGACY_HANDOFF_REL = ".pi/handoff.md"      # 改名前的目录，仅读取兼容
+NOTES_REL = ".jm/handoff-notes.md"
+AUTO_BEGIN = "<!-- jm:auto-summary:begin -->"
+AUTO_END = "<!-- jm:auto-summary:end -->"
+AUTO_MAX_CHARS = 300
 MAX_INJECT_CHARS = 2000
 
 
@@ -76,6 +84,43 @@ def write(root, content: str) -> Path:
             pass
     p.write_text(content.rstrip() + "\n", encoding="utf-8")
     return p
+
+
+def notes_path(root) -> Path:
+    return Path(root) / NOTES_REL
+
+
+def append_auto_summary(root, text: str, max_chars: int = AUTO_MAX_CHARS):
+    """把模型最终回答的前 max_chars 字写进交接笔记扩充文件的自动摘要块。
+
+    幂等：重复调用替换同一标记块，不会越写越长；手写内容原样保留在块外。
+    内容为空则跳过（返回 None），失败不抛出（笔记是增强，不能影响主流程）。
+    """
+    try:
+        body = " ".join(strip_surrogates(text or "").split())
+        body = redact(body)[:max_chars].strip()
+        if not body:
+            return None
+        p = notes_path(root)
+        old = p.read_text(encoding="utf-8") if p.exists() else ""
+        old = strip_surrogates(old)
+        ts = time.strftime("%Y-%m-%d %H:%M")
+        block = (f"{AUTO_BEGIN}\n## 自动摘要（模型最终回答摘录，{ts}）\n"
+                 f"{body}\n{AUTO_END}")
+        if AUTO_BEGIN in old and AUTO_END in old:
+            before = old.split(AUTO_BEGIN, 1)[0].rstrip()
+            after = old.split(AUTO_END, 1)[1].strip()
+            new = (before + "\n\n" if before else "") + block + \
+                  ("\n\n" + after if after else "")
+        else:
+            new = (old.rstrip() + "\n\n" if old.strip() else "") + block
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(new.rstrip() + "\n", encoding="utf-8")
+        tmp.replace(p)                      # 原子替换：半写状态不会被读到
+        return p
+    except Exception:
+        return None
 
 
 def inject_text(root) -> str:

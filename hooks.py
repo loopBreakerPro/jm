@@ -18,8 +18,10 @@ hooks.json（可选）——外部命令钩子：
 文件不存在时零开销（不产生任何子进程）。
 """
 import json
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import config
@@ -94,9 +96,12 @@ def run_before_tool_call(agent_name: str, tool: str, args_str: str, timeout: int
                           "tool": tool, "args": args_str})
     for cmd in cmds:
         try:
-            r = subprocess.run(cmd, shell=True, input=payload, capture_output=True,
-                               text=True, encoding="utf-8", errors="replace",
-                               timeout=timeout, env=_child_env())
+            r_kwargs = {"shell": True, "input": payload, "capture_output": True,
+                        "text": True, "encoding": "utf-8", "errors": "replace",
+                        "timeout": timeout, "env": _child_env()}
+            if sys.platform == "win32":
+                r_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            r = subprocess.run(cmd, **r_kwargs)
         except subprocess.TimeoutExpired:
             return f"已被钩子拦截（钩子超时>{timeout}s，fail-closed）: {cmd[:80]}"
         except Exception as e:

@@ -35,9 +35,29 @@ def write_meta(fp: Path, name: str, forked_from=None, model=None) -> None:
                       "model": model})
 
 
+def _trim_incomplete_tail(messages) -> int:
+    """中断在工具执行中：末尾 assistant 的 tool_calls 可能没有全部应答。
+
+    从尾部找最近一组 tool_calls；若有调用没有对应的 tool 消息，丢弃该组及其后
+    内容（否则重放会因协议不完整而直接拒绝恢复）。返回被丢弃的调用数。"""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        ids = {c.get("id") for c in m["tool_calls"]}
+        answered = {x.get("tool_call_id") for x in messages[i + 1:]
+                    if x.get("role") == "tool"}
+        if ids - answered:
+            del messages[i:]
+            return len(ids)
+        return 0
+    return 0
+
+
 def load_session(path):
     """读取会话文件，返回 (meta, messages)。版本不兼容或结构非法则抛 ValueError。
-    末行若不是合法 JSON（崩溃残留的半行），忽略并告警而不是拒绝整份会话。"""
+    末行若不是合法 JSON（崩溃残留的半行），忽略并告警而不是拒绝整份会话；
+    中断在工具执行中的未完成工具组会被丢弃（否则无法恢复）。"""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"会话文件不存在: {path}")
@@ -64,6 +84,10 @@ def load_session(path):
             raise ValueError(f"未知事件类型 {event.get('type')!r}: {path} 第 {n} 行")
     if meta is None:
         raise ValueError(f"缺少 meta 首行: {path}")
+    dropped = _trim_incomplete_tail(messages)
+    if dropped:
+        print(f"  [session] 会话尾部有未完成的工具调用，已丢弃该组"
+              f"（{dropped} 个）: {path}")
     validate_structure(messages)     # 重放前先校验 tool_call 配对完整
     return meta, messages
 

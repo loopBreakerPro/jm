@@ -20,7 +20,7 @@ def build(config_mod):
     config_mod.COMPACT_GROWTH_LOOKAHEAD = 2
     config_mod.COMPACT_HEADROOM_FLOOR = 16000
     config_mod.COMPACT_HEADROOM_MAX_RATIO = 0.45
-    config_mod.COMPACT_HIGH, config_mod.COMPACT_LOW = 800, 0
+    config_mod.COMPACT_TARGET_RATIO = 0.35
     config_mod.RECENT_TURNS, config_mod.AUDIT_ARCHIVE = 1, False
     return [{"role": "system", "content": "s"}, {"role": "user", "content": "t"},
             mk_asst("g1", "read_file", {"path": "a.py"}), mk_tool("g1", "内容 " * 60),
@@ -43,14 +43,41 @@ def test_adaptive_headroom(config_module):
 
 def test_trigger_modes(config_module):
     msgs = build(config_module)
-    config_module.COMPACT_HIGH = 10 ** 9
     out, st = compact.maybe_compact(msgs, "t", measured_tokens=70000, growth=1000)
     assert st is None                                  # 平缓增长不压（线 84000）
     out, st = compact.maybe_compact(msgs, "t", measured_tokens=90000, growth=1000)
     assert st["trigger"] == "tokens" and st["folded_groups"] >= 1
-    config_module.COMPACT_HIGH = 100
     out, st = compact.maybe_compact(msgs, "t", measured_tokens=500)   # 实测优先
     assert st is None
+
+
+def test_estimate_trigger_no_false_positive(config_module):
+    """回归：4 万字符的正常历史在 128k 窗口下不得压缩。
+
+    修复前用固定 COMPACT_HIGH=24000 **字符** 兜底，新任务首轮没有实测 token
+    时会直接误压；现在按 CJK 感知的 token 估算与真实窗口比较。"""
+    config_module.CONTEXT_TOKENS, config_module.COMPACT_AT = 128000, 0.6
+    config_module.COMPACT_GROWTH_LOOKAHEAD = 2
+    config_module.COMPACT_HEADROOM_FLOOR = 16000
+    config_module.COMPACT_HEADROOM_MAX_RATIO = 0.45
+    config_module.COMPACT_TARGET_RATIO = 0.35
+    config_module.RECENT_TURNS, config_module.AUDIT_ARCHIVE = 6, False
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "任务"}]
+    for i in range(20):
+        msgs += [mk_asst(f"g{i}", "read_file", {"path": f"f{i}.py"}),
+                 mk_tool(f"g{i}", "中文说明与代码片段 " * 200)]
+    assert compact.estimate_size(msgs) > 30000          # 场景和用户遇到的一致
+    out, st = compact.maybe_compact(msgs, "t")          # 无实测（新任务首轮）
+    assert st is None, "4 万字符 / 约 2 万 token 不该触发 128k 窗口的压缩"
+
+    huge = [{"role": "system", "content": "s"}, {"role": "user", "content": "任务"}]
+    for i in range(40):
+        huge += [mk_asst(f"h{i}", "read_file", {"path": f"h{i}.py"}),
+                 mk_tool(f"h{i}", "内容" * 5000)]
+    out, st = compact.maybe_compact(huge, "t")
+    assert st and st["trigger"] == "estimate"
+    assert st["target_tokens"] == int(128000 * 0.35)    # 压到窗口 35% 而不是 12k 字符
+    assert st["tokens_after"] <= st["tokens_before"]
 
 
 def test_structure_idempotent_protected(config_module):
@@ -89,7 +116,8 @@ def test_cache_aware_prefers_latest(config_module):
             {"role": "assistant", "content": "end"}]
     config_module.CONTEXT_TOKENS, config_module.COMPACT_AT = 100000, 0.6
     config_module.COMPACT_CACHE_AWARE = True
-    config_module.COMPACT_LOW = compact.estimate_size(msgs) - 50   # 折一个新组即达标
+    # 目标刚好比当前少 1 token：折一个新组即达标
+    config_module.COMPACT_TARGET_RATIO = (95000 - 1) / config_module.CONTEXT_TOKENS
     out, _ = compact.maybe_compact(msgs, "t", measured_tokens=95000, growth=None)
     t_old = next(m for m in out if m.get("tool_call_id") == "old1")
     t_new = next(m for m in out if m.get("tool_call_id") == "new1")

@@ -1,0 +1,52 @@
+"""R64：diff 审查 + 回滚面板 + 文件感知。"""
+import json
+from pathlib import Path
+import pytest
+import config
+import snapshot
+import tools as _tmod
+from tools import Toolset
+
+def _ts(tmp_path, role="main"):
+    config.CMD_MEM_LIMIT_MB = 0
+    return Toolset(tmp_path, role, name="test")
+
+def test_diff_review_skips_worker(tmp_path):
+    """非 main 角色直接返回空（workers 已被 _guard_paths 拦截，走不到这里）。"""
+    ts = _ts(tmp_path, role="worker")
+    r = ts._diff_review(tmp_path / "x.py", "old", "new")
+    assert r == ""
+
+def test_diff_review_accepts_main(tmp_path, monkeypatch):
+    ts = _ts(tmp_path, role="main")
+    monkeypatch.setattr(_tmod, "_confirm", lambda prompt: True)
+    r = ts._diff_review(tmp_path / "x.py", "", "print(1)\n")
+    assert r == ""
+
+def test_diff_review_rejects_when_user_says_no(tmp_path, monkeypatch):
+    ts = _ts(tmp_path, role="main")
+    monkeypatch.setattr(_tmod, "_confirm", lambda prompt: False)
+    r = ts._diff_review(tmp_path / "x.py", "old", "new")
+    assert "拒绝" in r
+
+def test_undo_gui_wired():
+    import app as A
+    assert "showUndo" in A.HTML and "undoSnap" in A.HTML
+    assert "closeUndo" in A.HTML
+    assert 'id="undo"' in A.HTML
+    assert "list_snapshots" in A.HTML
+    assert "restore_snapshot" in A.HTML
+
+def test_diff_review_in_code():
+    src = open(_tmod.__file__, encoding="utf-8").read()
+    assert "_diff_review" in src
+
+def test_mtime_conflict_hints(tmp_path):
+    ts = _ts(tmp_path)
+    p = tmp_path / "a.py"
+    p.write_text("v1\n", encoding="utf-8")
+    ts._seen[p] = p.stat().st_mtime_ns - 1
+    ts._read_content_cache[p] = 2
+    p.write_text("v1\nv2\nv3\n", encoding="utf-8")
+    r = ts._mtime_conflict(p)
+    assert "已被外部修改" in r

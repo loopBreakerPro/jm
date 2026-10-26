@@ -55,7 +55,29 @@ def save_dir(root, rel_path: str):
     return name
 
 
-def restore(root, n: int = 1):
+def list_snapshots(root, limit=40):
+    """回滚面板的数据源：最近 N 个快照的元数据（时间/文件/内容大小）。
+    不返回内容本身——面板只需要概览，如需预览由 restore_snapshot 处理。"""
+    d = _dir(root)
+    out = []
+    for f in sorted(d.glob("*.json"), reverse=True)[:limit]:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        out.append({
+            "file": rec.get("path", ""),
+            "time": rec.get("time", ""),
+            "kind": rec.get("kind") or "file",
+            "is_new": rec.get("content") is None,
+            "snapshot": f.name,
+        })
+    return out
+
+
+def count(root) -> int:
+    d = _dir(root)
+    return len(list(d.glob("*.json")))
     """撤销最近 n 次工具写/改（LIFO），返回描述列表。"""
     files = sorted(_dir(root).glob("*.json"))
     out = []
