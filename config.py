@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 # 版本号：桌面版"检查更新"以此与 GitHub Releases 最新 tag 对比
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # jm 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）；定义见下方 dotenv 段
 

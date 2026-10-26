@@ -483,9 +483,11 @@ class Api:
 
     # ---- 引擎控制 ----
     def env_check(self):
-        """GUI 启动自检：缺 Key 时给出可读指引，而不是让引擎静默退出。"""
-        return {"has_key": bool(config.API_KEY),
-                "base_dir": str(BASE_DIR)}
+        """启动自检：检查是否有可用提供商（.env 或 settings.json 任一有 key）。"""
+        data = self._load_settings()
+        has_prov = bool(data.get("providers"))
+        return {"has_key": has_prov or bool(config.API_KEY),
+                "base_dir": str(_USER_DIR)}
 
     def pick_folder(self):
         import webview
@@ -2420,7 +2422,8 @@ window.addEventListener('pywebviewready', async function(){
     document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
     const e = await pywebview.api.env_check();
     if(!e.has_key){
-      add(['[配置缺失] 未找到 API_KEY：请把 .env 放到本程序同目录（' + e.base_dir + '），可从 .env.example 复制后填入密钥，然后重启本程序。']);
+      add(['[首次使用] 请添加模型提供商（API Key + BASE_URL）']);
+      openSettings();                           // 直接打开设置，不用看文字说明
     }
   } catch(err) { add(['[初始化警告] ' + err]); }
   if(window.__jsErrors.length){

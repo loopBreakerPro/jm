@@ -61,12 +61,17 @@ sessions/logs/snapshots 中超龄文件（mtime 判定，活跃文件天然安�
 
 ## 桌面版（jm.exe，双击即用）
 
+从 [Releases](https://github.com/zzq-p/jm/releases) 下载 `jm.exe`，双击运行。
+
+**首次使用**：程序自动弹出设置窗口 → 点「＋ 添加模型提供商」→ 填入名称、BASE_URL、API_KEY、模型名 → 保存。配置保存在 `%APPDATA%/jm/settings.json`，下次打开即可用。
+
+不需要装 Python、不需要写 `.env`、不需要命令行。唯一前提是有一个 OpenAI 兼容的 API Key（DeepSeek、GLM、千问 等均可）。
+
+**从源码构建：**
 ```bash
 pip install -r requirements-desktop.txt
 pyinstaller --onefile --windowed --name jm app.py     # 产物 dist/jm.exe
 ```
-
-- 把 `jm.exe` 和 `.env` 放同一目录，双击即用，**无需安装 Python**；
 - 界面：**选择文件夹**（智能体根目录随切换，等价 `-C`）、单智能体/团队模式、
   实时日志流、**危险操作的批准/拒绝按钮**（终端里的 `[y/N]` 卡点变成 UI）、
   停止（杀整个进程树）、**检查更新**（对比 GitHub Releases 最新 tag）；
