@@ -639,12 +639,36 @@ class Toolset:
 
     def _settle_background(self, *a, **kw): return ""
 
-    def _note_change(self, p: Path):
+    def _note_change(self, p: Path, action: str = "edit"):
         """记录成功改动（相对路径），供 reward-hacking 可见性检查。"""
         try:
             self.changed_paths.add(p.resolve().relative_to(self.root).as_posix())
         except ValueError:
             pass
+        if self.role == "main" and config.AUTO_COMMIT:
+            self._auto_commit(p, action)
+
+    def _auto_commit(self, p: Path, action: str) -> None:
+        """AUTO_COMMIT=1 时把本次改动单独提交为 git 检查点（比快照更强的
+        回滚粒度，也方便人审每一步）。只提交被改的文件（git commit -- <path>），
+        不碰暂存区其他内容；非 git 仓库/未配身份/内容无变化 → 静默跳过。"""
+        env = {**_child_env(), "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+        kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
+                  "errors": "replace", "timeout": 10, "cwd": str(self.root), "env": env}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            rel = p.relative_to(self.root).as_posix()
+            inside = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], **kwargs)
+            if inside.returncode != 0 or inside.stdout.strip() != "true":
+                return
+            subprocess.run(["git", "add", "--", rel], **kwargs)
+            r = subprocess.run(["git", "commit", "-m", f"jm: {action} {rel}", "--", rel],
+                               **kwargs)
+            journal.log_event(self.name, "auto_commit", root=self.root,
+                              path=rel, ok=(r.returncode == 0))
+        except Exception:
+            pass                                  # 检查点是增强，任何失败不影响写入
 
     def _test_run_summary(self, cmd: str, result: str) -> str:
         """跑测试命令后输出改动摘要；若新增改动全是测试文件而源码未动 →
@@ -731,7 +755,7 @@ class Toolset:
             self._write_text_meta(p, content, meta)
             self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1
-        self._note_change(p)
+        self._note_change(p, "write")
         self._log_edit(p, old_bytes.decode("utf-8", "replace") if old_bytes else "", content)
         note = ""
         hits = scan_secrets(content)

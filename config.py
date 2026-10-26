@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 # 版本号：桌面版"检查更新"以此与 GitHub Releases 最新 tag 对比
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 # jm 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）；定义见下方 dotenv 段
 
@@ -36,6 +36,11 @@ PLAN_ENFORCE_NUDGES = int(os.environ.get("PLAN_ENFORCE_NUDGES", "3"))
 
 # 收尾闸门："编辑未通过测试验证"最多强推几次先跑测试（有界，防死循环）
 VERIFY_NUDGES = int(os.environ.get("VERIFY_NUDGES", "2"))
+
+# 自动检查点：main 角色每次成功写/改文件后把该文件单独 git commit（默认关）。
+# 只提交被改的那个文件（git commit -- <path>），不碰暂存区其他内容；
+# 非 git 仓库/未配 git 身份/内容无变化时静默跳过（snapshots 仍然兜底）
+AUTO_COMMIT = os.environ.get("AUTO_COMMIT", "0") != "0"
 
 # 用户钩子（hooks.json）与权限规则（permissions.json），均放 jm 安装目录；
 # 文件不存在时零开销。设 0 关闭对应层（内建防护不受影响）

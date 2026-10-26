@@ -29,10 +29,13 @@ def append_event(fp: Path, event: dict) -> None:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def write_meta(fp: Path, name: str, forked_from=None, model=None) -> None:
+def write_meta(fp: Path, name: str, forked_from=None, model=None,
+               role=None, mode=None) -> None:
+    """meta 记录角色与模式：resume 时据此按原样重建（readonly/计划会话
+    不会升级成全权限主代理）。旧文件无这两个字段 → resume 按 main 处理。"""
     append_event(fp, {"v": VERSION, "type": "meta", "name": name,
                       "forked_from": str(forked_from) if forked_from else None,
-                      "model": model})
+                      "model": model, "role": role, "mode": mode})
 
 
 def _trim_incomplete_tail(messages) -> int:

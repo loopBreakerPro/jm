@@ -35,14 +35,16 @@ if [ "${1:-}" = "--release" ]; then
   echo "== 3/3 上传 Release 资产 =="
   export GH_TOKEN=$(printf "protocol=https\nhost=github.com\n" | git credential fill 2>/dev/null | grep '^password=' | cut -d= -f2-)
   [ -n "$GH_TOKEN" ] || { echo "未取到 GitHub 凭据"; exit 1; }
+  # 按资产名精确匹配 jm.exe（固定删"第一个资产"在多资产时会删错对象）
   AID=$(curl -s -H "Authorization: token $GH_TOKEN" \
         https://api.github.com/repos/zzq-p/jm/releases/latest \
-        | python -c "import json,sys; a=json.load(sys.stdin)['assets']; print(a[0]['id'] if a else '')")
+        | python -c "import json,sys; d=json.load(sys.stdin); a=[x for x in d.get('assets',[]) if x.get('name')=='jm.exe']; print(a[0]['id'] if a else '')")
   [ -n "$AID" ] && curl -s -X DELETE -H "Authorization: token $GH_TOKEN" \
       "https://api.github.com/repos/zzq-p/jm/releases/assets/$AID" -o /dev/null
   RID=$(curl -s -H "Authorization: token $GH_TOKEN" \
         https://api.github.com/repos/zzq-p/jm/releases/latest \
-        | python -c "import json,sys; print(json.load(sys.stdin)['id'])")
+        | python -c "import json,sys; print(json.load(sys.stdin).get('id',''))")
+  [ -n "$RID" ] || { echo "未找到 Release（先在 GitHub 上创建）"; exit 1; }
   curl -s -X POST -H "Authorization: token $GH_TOKEN" \
        -H "Content-Type: application/octet-stream" \
        --data-binary @dist/jm.exe \

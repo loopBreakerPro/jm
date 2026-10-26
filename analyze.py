@@ -18,7 +18,15 @@ EVALS = Path("evals/results.jsonl")
 def _load(path: Path):
     if not path.exists():
         return []
-    return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    out = []
+    for l in path.read_text(encoding="utf-8").splitlines():
+        if not l.strip():
+            continue
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            continue                     # 崩溃残留的半行：跳过，不让整个报告崩掉
+    return out
 
 
 def report(log_path=LOG, evals_path=EVALS) -> str:
@@ -72,11 +80,15 @@ def report(log_path=LOG, evals_path=EVALS) -> str:
         lines.append("== 评测（持续通过率与趋势）==")
         by_id = defaultdict(list)
         for e in evals:
-            by_id[e["id"]].append(e)
+            tid = e.get("id")
+            if tid is None:
+                continue
+            by_id[tid].append(e)
         for tid, rs in sorted(by_id.items()):
-            rate = sum(1 for r in rs if r["pass"]) / len(rs)
-            lines.append(f"  {tid}: {sum(1 for r in rs if r['pass'])}/{len(rs)}"
-                         f" 通过（{rate:.0%}），最近一次 {'PASS' if rs[-1]['pass'] else 'FAIL'}")
+            rate = sum(1 for r in rs if r.get("pass")) / len(rs)
+            lines.append(f"  {tid}: {sum(1 for r in rs if r.get('pass'))}/{len(rs)}"
+                         f" 通过（{rate:.0%}），最近一次 "
+                         f"{'PASS' if rs[-1].get('pass') else 'FAIL'}")
         recent, older = evals[-5:], evals[:-5]
         if older:
             r_rate = sum(1 for e in recent if e["pass"]) / len(recent)

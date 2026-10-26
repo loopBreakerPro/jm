@@ -12,7 +12,6 @@
 安全要点：只允许**一个**读者（避免 input() 与线程抢 stdin 造成丢输入）；
 审批优先（y/n 永远当答案，不当任务文本）。
 """
-import itertools
 import queue
 import sys
 import threading
@@ -26,8 +25,6 @@ class Broker:
         self.stream = stream if stream is not None else sys.stdin
         self.lines = queue.Queue()
         self._guidance = queue.Queue()
-        self._approval_waiting = itertools.count()  # 用计数器表示是否有审批在等
-        self._waiting = 0
         self._closed = False
         self._t = threading.Thread(target=self._pump, daemon=True)
         self._t.start()
@@ -55,13 +52,7 @@ class Broker:
         """审批询问：等一行 y/n。非 y/n 的行视为「追加指令」暂存，不当作答案。"""
         print(prompt, end="", flush=True)
         while True:
-            with _lock:
-                self._waiting += 1
-            try:
-                line = self._get()
-            finally:
-                with _lock:
-                    self._waiting -= 1
+            line = self._get()
             if line is None:
                 return False                      # EOF：安全默认（拒绝）
             ans = line.strip().lower()

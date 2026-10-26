@@ -121,6 +121,19 @@ def _git_note(root) -> str:
         return ""
 
 
+    return ""
+
+
+# 只读/计划两种受限模式的系统提示后缀（创建与 --resume 恢复共用一份，防漂移）
+_PLAN_SUFFIX = ("\n\n当前为【计划模式】：你没有写文件/执行命令的工具，"
+                "只做只读调研并产出可执行计划。计划必须包含：\n"
+                "1) 目标与验收标准；2) 分步骤（每步改哪些文件、做什么）；"
+                "3) 风险与回滚方式；4) 需要用户确认的决策点。\n"
+                "不要写代码实现，等用户确认计划后再执行。")
+_READONLY_SUFFIX = ("\n\n当前为只读分析模式：没有写文件与执行命令的工具。"
+                    "请基于 repo_map/grep/find_symbol/read_file 做分析，结论里给出"
+                    "具体的修改建议（精确的 old/new 片段），由人来执行。")
+
 SYSTEM_PROMPT = """你是 jm 编程智能体（运行在 jm 框架中，底层大语言模型由用户配置，
 可能是 DeepSeek、GLM、Qwen 等任意模型——被问及身份时如实说明即可，不要虚构厂商）。
 你是一个在项目目录中工作的编程智能体，工作流程：
@@ -192,7 +205,8 @@ class CodingAgent:
     system_prompt / toolset / name 都可注入：team.py 用它实例化角色不同的总代理和子代理。
     """
 
-    def __init__(self, system_prompt=None, toolset=None, name="agent", model=None):
+    def __init__(self, system_prompt=None, toolset=None, name="agent",
+                 model=None, mode="main"):
         if not config.API_KEY:
             sys.exit("请先设置 API_KEY 环境变量（或复制 .env.example 为 .env 填入），参见 README.md")
         for stream in (sys.stdout, sys.stderr):
@@ -251,7 +265,9 @@ class CodingAgent:
                 pass
         if config.SESSION_AUTOSAVE:
             self.session_file = session.new_session_path(name)
-            session.write_meta(self.session_file, name, model=self.model)
+            # 角色与模式落盘：--resume 按原样恢复（readonly/plan 不升级成 main）
+            session.write_meta(self.session_file, name, model=self.model,
+                               role=self.toolset.role, mode=mode)
             for m in self.messages:
                 self._persist(m)
 
@@ -322,12 +338,32 @@ class CodingAgent:
 
     @classmethod
     def resume(cls, path) -> "CodingAgent":
-        """从会话文件恢复：重放历史到内存，后续写入分叉的新文件，原文件不可变。"""
+        """从会话文件恢复：重放历史到内存，后续写入分叉的新文件，原文件不可变。
+        角色/模式随 meta 恢复——readonly/计划会话不会升级成全权限主代理
+        （旧会话没有 mode 字段时，按记录的角色最小权限处理）。"""
         meta, messages = session.load_session(path)
-        a = cls(name=meta.get("name") or "agent")
+        mode = meta.get("mode") or ""
+        role = meta.get("role") or "main"
+        if mode not in ("main", "plan", "readonly"):
+            mode = "readonly" if role == "readonly" else "main"
+        if role == "worker":
+            mode = "readonly"                     # worker 会话按只读恢复（最小权限）
+        name = meta.get("name") or "agent"
+        toolset = Toolset(Path.cwd(),
+                          "readonly" if mode in ("plan", "readonly") else "main",
+                          name=name)
+        system_prompt = None
+        if mode == "plan":
+            system_prompt = SYSTEM_PROMPT + _PLAN_SUFFIX
+        elif mode == "readonly":
+            system_prompt = SYSTEM_PROMPT + _READONLY_SUFFIX
+        a = cls(system_prompt=system_prompt, toolset=toolset, name=name,
+                model=meta.get("model"), mode=mode)
         old = a.session_file
         a.session_file = session.new_session_path(a.name)
-        session.write_meta(a.session_file, a.name, forked_from=path)
+        session.write_meta(a.session_file, a.name, forked_from=path,
+                           model=meta.get("model"),
+                           role=a.toolset.role, mode=mode)
         a.messages = list(messages)
         hist = a._historical_changed_paths(a.messages)
         a.toolset.changed_paths |= hist          # 恢复"已改过"的事实（跨会话不失忆）
@@ -1200,19 +1236,13 @@ def main():
         print(f"已恢复会话（fork 自 {path}），继续对话。")
     elif plan_mode:
         agent = CodingAgent(
-            system_prompt=SYSTEM_PROMPT + "\n\n当前为【计划模式】：你没有写文件/执行命令的工具，"
-            "只做只读调研并产出可执行计划。计划必须包含：\n"
-            "1) 目标与验收标准；2) 分步骤（每步改哪些文件、做什么）；"
-            "3) 风险与回滚方式；4) 需要用户确认的决策点。\n"
-            "不要写代码实现，等用户确认计划后再执行。",
-            toolset=Toolset(Path.cwd(), "readonly", name="main"))
+            system_prompt=SYSTEM_PROMPT + _PLAN_SUFFIX,
+            toolset=Toolset(Path.cwd(), "readonly", name="main"), mode="plan")
         rest = argv
     elif read_only:
         agent = CodingAgent(
-            system_prompt=SYSTEM_PROMPT + "\n\n当前为只读分析模式：没有写文件与执行命令"
-            "的工具。请基于 repo_map/grep/read_file 做分析，结论里给出具体的修改建议"
-            "（精确的 old/new 片段），由人来执行。",
-            toolset=Toolset(Path.cwd(), "readonly", name="main"))
+            system_prompt=SYSTEM_PROMPT + _READONLY_SUFFIX,
+            toolset=Toolset(Path.cwd(), "readonly", name="main"), mode="readonly")
         rest = argv
     else:
         agent = CodingAgent()

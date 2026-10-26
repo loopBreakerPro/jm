@@ -133,10 +133,18 @@ pyinstaller --onefile --windowed --name jm app.py     # 产物 dist/jm.exe
 |---|---|
 | `read_file` | 读文件（支持 offset/limit 分段读大文件） |
 | `write_file` | 创建/覆盖文件 |
-| `edit_file` | 精确字符串替换（改代码首选，要求旧片段唯一） |
-| `run_command` | 执行 shell 命令（跑测试/编译，形成验证闭环） |
+| `edit_file` | 精确字符串替换（改代码首选，支持 edits[] 批量原子修改） |
+| `run_command` | 执行 shell 命令（跑测试/编译；`background=true` 后台运行） |
 | `glob_files` | 按通配符找文件 |
-| `grep` | 按正则搜内容 |
+| `grep` | 按正则搜内容（本机装有 ripgrep 时自动加速，`RG_PATH` 可指定路径） |
+| `repo_map` | 仓库总览（文件树 + Python 符号按被引用热度排序） |
+| `find_symbol` | 查 Python 类/函数的定义与引用（跨文件改动前查影响面） |
+| `web_fetch` | 抓取网页/文档为纯文本（`WEB_ALLOW` 白名单 + SSRF 防护） |
+| `verify` | 运行受当前改动影响的测试（自动把改动映射到测试文件） |
+| `task_output` | 查看/终止后台任务 |
+| `agent_task` | 派只读研究子代理做大范围调研（不污染主对话） |
+| `update_plan` | 提交/更新结构化计划（计划模式契约） |
+| `search_history` | 检索历史会话（找早前结论/报错原文，自动去重） |
 
 安全设计：所有文件访问被限制在启动目录内（拒绝 `..` 越界）；
 `rm -rf`、`git reset --hard` 等危险命令会先请求人工确认（子代理则是直接拦截）；
@@ -396,6 +404,7 @@ python agent.py --sandbox "检查这个项目的安全问题"
   版本不兼容会明确拒绝加载；
 - **resume 重放 + 分叉**：`python agent.py --resume <file>`（或 `--last` 取最近）
   重建 messages 后写入**新的分叉文件**（meta 记录 `forked_from`），原始会话不可变；
+  角色/模式随 meta 恢复——只读/计划会话恢复后仍是只读，不会升级成全权限主代理；
 - API 调用带指数退避重试（429/网络抖动/5xx，`API_RETRIES` 默认 5 次），
   重试耗尽也会保存进度并提示 resume 路径，一次抖动不再毁掉整个任务。
 
@@ -441,18 +450,50 @@ python agent.py --sandbox "检查这个项目的安全问题"
 - **只读模式**（`--read-only`）、**成本估算**（`COST_PER_MTOK_*` 配置后
   run_end 记录 cost_usd）、**缓存感知压缩**（默认新者优先折叠，
   保住 DeepSeek 上下文缓存前缀）；
-- **测试套件**：`tests/` 下 290 个 pytest 用例（`pytest.ini` 限定只收集 tests/，
+- **测试套件**：`tests/` 下 330+ 个 pytest 用例（`pytest.ini` 限定只收集 tests/，
   避免把评测产物当测试），覆盖路径沙箱、受保护路径、测试文件防篡改、
   语法预校验、CRLF/BOM 与跨行编辑、mtime、压缩（结构/幂等/自适应/缓存感知）、
   会话往返/分叉、快照、MCP（本地假服务器）、团队校验/恢复、
-  以及 R1-R4 各轮"取证→修复"的回归用例。
+  以及 R1-R6 各轮"取证→修复"的回归用例。
+
+## 编程纵深与智能体闭环（第五批）
+
+- **符号索引**：repo_map 的 Python 符号按"被引用热度"排序（import 关系图 +
+  ast 增量缓存），一眼看出仓库的核心依赖；目录遍历带剪枝（node_modules 等
+  不进入）；**find_symbol** 查定义与引用（文件:行号），跨文件修改前先查影响面；
+- **web_fetch 查文档**：只读 GET 转纯文本（去 script/style、实体反转义）；
+  域名须在 `WEB_ALLOW`（与 NET_ALLOW 叠加）白名单内，私网/环回地址一律拒绝
+  （SSRF 防护，字面量与解析后的 IP 双重校验）；
+- **ripgrep 加速**：本机装有 rg 时 grep 自动走 rg（快 10-100×、遵守
+  .gitignore；`RG_PATH` 可指定路径），无 rg 回退纯 Python，结果格式一致；
+- **编码保持**：编辑探测 BOM/UTF-8/GBK 并按原编码写回——GBK 源文件不再被
+  静默写成 UTF-8 丢字；新内容超出原编码表示范围时整文件升级 UTF-8；
+- **验证闭环**：`verify` 工具自动把改动模块映射到引用它的测试文件（映射不到
+  跑全量）；run_command 跑测试且通过同样推进"验证点"；存在未验证的编辑时
+  收尾闸门把模型打回先测试（最多 `VERIFY_NUDGES`=2 次，防死循环；
+  闸门 fail-open，任何意外不影响任务主流程）；
+- **研究子代理**：`agent_task` 派短命只读子代理（PLANNER_MODEL）做大范围
+  调研，返回「结论→证据→风险」摘要，不写文件、不污染主对话（仅主代理可用）；
+- **后台任务**：`run_command` 的 `background=true` 启动 dev server/watch 构建
+  不等待，`task_output` 查看输出/停止；引擎退出自动终止全部后台进程树；
+- **git 工作区快照**：会话开始把分支、未提交改动、最近提交注入系统提示
+  （只读命令，非 git 仓库为空）；
+- **AUTO_COMMIT 检查点**（默认关）：开启后 main 角色每次成功写/改把该文件
+  单独 `git commit`（只提交被改文件，不碰暂存区其他内容），比快照更强的
+  回滚粒度，方便人审每一步；
+- **resume 角色持久化**：会话 meta 记录角色/模式，`--resume` 恢复只读/计划
+  会话保持原权限，不再升级成全权限主代理；
+- **CI 与发版自动化**：GitHub Actions 在 push/PR 时跑全量测试（windows
+  runner）；推 `v*` tag 自动构建 exe 并上传 Release（本地 build.sh 保留作
+  备用，构建前同样强制跑测试）。
 
 ## 仍然开放（需决策或更大改动）
 
-容器沙箱（Docker/WSL 路线）、多文件原子修改+测试失败回滚、流式输出与
-diff 逐块接受/拒绝的交互 UI、repo map/测试结果缓存、
-用户接受率与更多评测集（数据飞轮）、许可证扫描、flaky 测试识别、
-跨进程文件锁、POSIX 路径实测（killpg/rlimit 分支未在真实 POSIX 上跑过）。
+流式输出与 diff 逐块接受/拒绝的交互 UI、LSP 诊断（编辑后类型/导入错误
+自动回灌）、语义检索（embedding 索引）、测试失败自动回滚（verify 已提醒，
+尚未自动回退）、用户接受率与更多评测集（数据飞轮）、许可证扫描、
+flaky 测试识别、跨进程文件锁、POSIX 路径实测（killpg/rlimit 分支未在
+真实 POSIX 上跑过）。
 
 ## 更换模型服务商
 
@@ -477,8 +518,8 @@ diff 逐块接受/拒绝的交互 UI、repo map/测试结果缓存、
 
 ## 后续可演进的方向
 
-- **diff 审查**：每次修改生成 diff，让用户确认后再落盘；
-- **会话持久化**：把 `messages` 存成 JSON，支持断点续聊。
+以「仍然开放」一节为准（LSP 诊断、语义检索、diff 逐块接受/拒绝、数据飞轮等）；
+本节旧条目（diff 审查、会话持久化）均已落地，见上文对应章节。
 
 ## 开源协议
 
