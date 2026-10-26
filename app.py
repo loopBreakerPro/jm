@@ -2017,7 +2017,8 @@ function renderDiffLines(container, text){
 async function refreshPlan(){
   const r = await pywebview.api.get_plan();
   const box = document.getElementById('planbox');
-  if(!r || !r.plan){ box.style.display = 'none'; return; }
+  // 引擎停止后不再显示计划卡片（计划文件还在磁盘上，但没人执行了）
+  if(!r || !r.plan || !isRunning){ box.style.display = 'none'; return; }
   box.style.display = 'block';
   const p = r.plan;
   box.innerHTML = '';
@@ -2295,13 +2296,20 @@ function renderServices(s){
 function closeTimeline(){
   document.getElementById('tl').style.display = 'none';
 }
-async function checkUpdate(){
+async function checkUpdate(silent){
   const r = await pywebview.api.check_update();
-  add(['[更新] ' + r.msg]);
-  if(r.status === 'update' && r.url){
-    if(confirm(r.msg + ' 前往下载页？')) window.open(r.url);
+  if(r.status === 'latest' && !silent){
+    add(['[更新] 已是最新版本 v' + VERSION]);
+  }
+  if(r.status === 'update'){
+    add(['[更新] ' + r.msg + '（点击下载）']);
+    if(r.url && confirm(r.msg + ' 是否打开下载页？')) window.open(r.url);
+  }
+  if(r.status === 'error' && !silent){
+    add(['[更新] ' + r.msg]);
   }
 }
+let VERSION = '';
 function copyLog(){
   const text = log.innerText;
   if(navigator.clipboard && navigator.clipboard.writeText){
@@ -2420,6 +2428,7 @@ document.getElementById('imgfile').addEventListener('change', function(){
 window.addEventListener('pywebviewready', async function(){
   try {
     document.getElementById('ver').textContent = 'v' + await pywebview.api.version();
+    VERSION = await pywebview.api.version();
     const e = await pywebview.api.env_check();
     if(!e.has_key){
       add(['[首次使用] 请添加模型提供商（API Key + BASE_URL）']);
@@ -2435,6 +2444,7 @@ window.addEventListener('pywebviewready', async function(){
   setInterval(refreshPlan, 3000);
   refreshProjects();
   refreshActive();
+  checkUpdate(true);                    // 静默检查，有新版本才通知
 });
 
 </script>
