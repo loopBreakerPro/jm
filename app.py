@@ -371,6 +371,7 @@ class Api:
                         "base_url": p.get("base_url", ""),
                         "model": p.get("model", ""),
                         "planner_model": p.get("planner_model", ""),
+                        "reasoning_effort": p.get("reasoning_effort", ""),
                         "key_hint": ("…" + key[-4:]) if len(key) > 4 else ("已设置" if key else ""),
                         "active": i == data.get("active", -1)})
         return out
@@ -384,7 +385,8 @@ class Api:
                  "base_url": str(provider.get("base_url") or "").strip(),
                  "api_key": str(provider.get("api_key") or "").strip(),
                  "model": str(provider.get("model") or "").strip(),
-                 "planner_model": str(provider.get("planner_model") or "").strip()}
+                 "planner_model": str(provider.get("planner_model") or "").strip(),
+                 "reasoning_effort": str(provider.get("reasoning_effort") or "").strip()[:10]}
         if not clean["base_url"] or not clean["api_key"] or not clean["model"]:
             return {"ok": False, "msg": "BASE_URL、API_KEY、模型 均为必填"}
         if (not isinstance(index, int) or isinstance(index, bool) or index < 0
@@ -475,6 +477,8 @@ class Api:
         env = {"API_KEY": p["api_key"], "BASE_URL": p["base_url"], "MODEL": p["model"]}
         if p.get("planner_model"):
             env["PLANNER_MODEL"] = p["planner_model"]
+        if p.get("reasoning_effort"):
+            env["REASONING_EFFORT"] = p["reasoning_effort"]
         return env
 
     # ---- 引擎控制 ----
@@ -1372,6 +1376,14 @@ HTML = """<!DOCTYPE html>
       <label>规划模型（可选，留空则与模型一致）</label>
       <input id="f_planner" list="f_models_list2" placeholder="例: deepseek-reasoner">
       <datalist id="f_models_list2"></datalist>
+      <label>推理强度（可选，支持 o1/o3/deepseek-reasoner）</label>
+      <select id="f_reasoning" style="width:100%; box-sizing:border-box; border:1px solid var(--line);
+        border-radius:6px; padding:7px 10px; font-size:13px; background:#fff;">
+        <option value="">不设置（默认）</option>
+        <option value="low">low（快速）</option>
+        <option value="medium">medium（均衡）</option>
+        <option value="high">high（深度推理）</option>
+      </select>
       <div class="err" id="f_err"></div>
       <div class="row">
         <button onclick="hideForm()">取消</button>
@@ -1506,6 +1518,17 @@ function handleLine(l){
     det.className = 'toolcall';
     const sum = document.createElement('summary');
     sum.textContent = '[' + ev.agent + '] ' + ev.tool + '(' + ev.preview + ')';
+    const cpy = document.createElement('span');
+    cpy.textContent = ' 复制';
+    cpy.style.cssText = 'color:var(--acc);font-size:11px;cursor:pointer;margin-left:8px;';
+    cpy.onclick = function(e){
+      e.preventDefault();
+      e.stopPropagation();
+      navigator.clipboard.writeText((ev.full || '') + String.fromCharCode(10)).then(function(){
+        cpy.textContent = ' ✓已复制'; setTimeout(function(){ cpy.textContent = ' 复制'; }, 1200);
+      });
+    };
+    sum.appendChild(cpy);
     det.appendChild(sum);
     const pre = document.createElement('pre');
     pre.textContent = ev.chars > 6000
@@ -1855,6 +1878,7 @@ function showForm(index, p){
   document.getElementById('f_key').value = p ? p.api_key : '';
   document.getElementById('f_model').value = p ? p.model : '';
   document.getElementById('f_planner').value = p ? (p.planner_model || '') : '';
+  document.getElementById('f_reasoning').value = p ? (p.reasoning_effort || '') : '';
   document.getElementById('f_err').style.display = 'none';
 }
 async function editProv(index){
@@ -1917,6 +1941,7 @@ async function saveProv(){
     api_key: document.getElementById('f_key').value,
     model: document.getElementById('f_model').value,
     planner_model: document.getElementById('f_planner').value,
+    reasoning_effort: document.getElementById('f_reasoning').value,
   };
   const idx = document.getElementById('f_index').value;
   const r = await pywebview.api.save_provider(idx === '' ? null : parseInt(idx), payload);

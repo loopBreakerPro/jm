@@ -436,7 +436,7 @@ python agent.py --sandbox "检查这个项目的安全问题"
 - **只读模式**（`--read-only`）、**成本估算**（`COST_PER_MTOK_*` 配置后
   run_end 记录 cost_usd）、**缓存感知压缩**（默认新者优先折叠，
   保住 DeepSeek 上下文缓存前缀）；
-- **测试套件**：`tests/` 下 49 个 pytest 用例（`pytest.ini` 限定只收集 tests/，
+- **测试套件**：`tests/` 下 290 个 pytest 用例（`pytest.ini` 限定只收集 tests/，
   避免把评测产物当测试），覆盖路径沙箱、受保护路径、测试文件防篡改、
   语法预校验、CRLF/BOM 与跨行编辑、mtime、压缩（结构/幂等/自适应/缓存感知）、
   会话往返/分叉、快照、MCP（本地假服务器）、团队校验/恢复、

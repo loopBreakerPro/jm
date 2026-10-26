@@ -331,17 +331,20 @@ class CodingAgent:
         self._emit_status("thinking")
         delay, last = 1.0, None
         timeout_failures = 0
+        extra = {}
+        if getattr(config, "REASONING_EFFORT", ""):
+            extra["reasoning_effort"] = config.REASONING_EFFORT
         for attempt in range(config.API_RETRIES):
             try:
                 if not config.STREAM:
                     return self.client.chat.completions.create(
                         model=self.model, messages=self.messages,
-                        tools=self.schemas,
+                        tools=self.schemas, **extra,
                     )
                 return self._consume_stream(self.client.chat.completions.create(
                     model=self.model, messages=self.messages,
                     tools=self.schemas, stream=True,
-                    stream_options={"include_usage": True},
+                    stream_options={"include_usage": True}, **extra,
                 ))
             except _RETRYABLE as e:
                 # 超时不无限重试：半开连接每轮等满 API_TIMEOUT，5 次就是十分钟

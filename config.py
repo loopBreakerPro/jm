@@ -158,6 +158,8 @@ API_TIMEOUT = int(os.environ.get("API_TIMEOUT", "120"))
 
 # 模型分级：总代理/规划用 PLANNER_MODEL（可填 deepseek-reasoner），子代理与单智能体用 MODEL
 PLANNER_MODEL = os.environ.get("PLANNER_MODEL") or MODEL
+# 推理强度（支持 o1/o3/deepseek-reasoner）：low / medium / high；空 = 不设置
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "")
 
 # 编辑快照与撤销（--undo）：关闭则编辑前不再保存原内容
 SNAPSHOT_ENABLE = os.environ.get("SNAPSHOT_ENABLE", "1") != "0"

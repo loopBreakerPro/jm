@@ -50,3 +50,20 @@ def test_mtime_conflict_hints(tmp_path):
     p.write_text("v1\nv2\nv3\n", encoding="utf-8")
     r = ts._mtime_conflict(p)
     assert "已被外部修改" in r
+
+
+def test_edit_file_diff_review_main(tmp_path, monkeypatch):
+    """edit_file 在主代理角色下触发 diff 审查。"""
+    ts = _ts(tmp_path, role="main")
+    monkeypatch.setattr(_tmod, "_confirm", lambda prompt: True)
+    p = tmp_path / "e.py"
+    p.write_text("x=1\ny=2\n", encoding="utf-8")
+    ts._seen[p] = p.stat().st_mtime_ns
+    result = ts.edit_file("e.py", "x=1", "x=9")
+    assert "已替换" in result or "替换" in result
+    assert (tmp_path / "e.py").read_text(encoding="utf-8") == "x=9\ny=2\n"
+
+
+def test_tool_copy_button_wired():
+    import app as A
+    assert "复制" in A.HTML and "clipboard" in A.HTML
