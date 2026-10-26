@@ -107,7 +107,7 @@ def test_repo_map_gitignore(tmp_path):
         "class App:\n    pass\n\ndef main():\n    return App()\n", encoding="utf-8")
     ws = Toolset(tmp_path, "worker", name="w")            # 构造时读 .gitignore
     m = ws.repo_map()
-    assert "app.py" in m and "App, main" in m
+    assert "app.py" in m and "class App" in m and "def main()" in m
     assert "ignored" not in m and "debug.log" not in m
 
 

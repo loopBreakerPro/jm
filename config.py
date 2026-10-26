@@ -138,6 +138,10 @@ AUDIT_DIR = os.environ.get("AUDIT_DIR", "logs/audit")
 ALLOW_NETWORK = os.environ.get("ALLOW_NETWORK", "0") != "0"
 NET_ALLOW = [s.strip() for s in os.environ.get("NET_ALLOW", "").split(",") if s.strip()]
 
+# web_fetch（查文档工具）的域名白名单，与 NET_ALLOW 叠加生效（逗号分隔）。
+# 私网/环回地址一律拒绝（SSRF 防护）；ALLOW_NETWORK=1 时放开全部公网域名
+WEB_ALLOW = [s.strip() for s in os.environ.get("WEB_ALLOW", "").split(",") if s.strip()]
+
 # 子进程环境净化：名称含密钥特征的变量（API_KEY/*TOKEN*/*SECRET* 等）默认剔除，
 # 此处可显式豁免需要透传的变量名（逗号分隔）
 ENV_ALLOW = [s.strip() for s in os.environ.get("ENV_ALLOW", "").split(",") if s.strip()]

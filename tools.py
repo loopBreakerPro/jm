@@ -16,13 +16,19 @@ Toolset（工具集）按角色实例化，所有路径都被限制在该实例�
     覆盖已存在文件前必须先 read_file；写入内容做密钥扫描告警；
   - REFUSAL_MARKERS：所有拒绝/审批记录的输出特征，compact.py 据此永不压缩。
 """
+import ast
 import difflib
 import fnmatch
+import html as _htmllib
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import threading
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import config
@@ -280,6 +286,10 @@ def _windows_job_handle(mem_bytes: int):
 
 
 class Toolset:
+    _PY_INDEX_CAP = 300          # 符号索引最多解析的 py 文件数
+    _SYMS_PER_FILE = 12          # repo_map 每文件最多列出的符号数
+    _SYM_FILE_CAP = 200_000      # 超大 py 文件不进符号索引（解析慢、信息密度低）
+
     def __init__(self, root, role: str = "main", name: str = "agent"):
         self.root = Path(root).resolve()
         self.role = role
@@ -294,6 +304,7 @@ class Toolset:
         self.reported_changes = set()  # 已在"测试运行摘要"里报告过的文件
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}
+        self._py_index_cache = {}    # rel -> {"mtime","symbols","imports"}（ast 符号索引）
         self._extra_ignores = self._load_gitignore()
 
     def _load_gitignore(self):
@@ -445,24 +456,45 @@ class Toolset:
                         f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
         return None
 
-    # ---------- 文件读写（换行符/BOM 保持） ----------
+    # ---------- 文件读写（换行符/BOM/编码保持） ----------
+
+    # 解码尝试顺序：UTF-8 严格解码失败再试 GBK（中文 Windows 的 GBK 源文件
+    # 不再产生 U+FFFD 丢字）；都失败按 UTF-8 宽松解（二进制已被 _file_guard 拦截）
+    _FALLBACK_ENCODINGS = ("utf-8", "gbk")
 
     @staticmethod
     def _read_text_meta(p: Path):
-        """返回 (text, bom, crlf)：text 已归一为 \\n，便于精确匹配。"""
+        """返回 (text, meta)：meta 记录 BOM/换行风格/原始编码，写回时原样保持——
+        GBK 源文件被编辑后仍是 GBK，不会被静默写成 UTF-8 丢字。"""
         raw = p.read_bytes()
         bom = raw.startswith(_BOM)
-        text = raw.decode("utf-8-sig" if bom else "utf-8", errors="replace")
-        return text, bom, "\r\n" in text
+        data = raw[3:] if bom else raw
+        enc = None
+        for candidate in Toolset._FALLBACK_ENCODINGS:
+            try:
+                text = data.decode(candidate)
+                enc = candidate
+                break
+            except UnicodeDecodeError:
+                continue
+        if enc is None:
+            text, enc = data.decode("utf-8", "replace"), "utf-8"
+        return text, {"bom": bom, "crlf": "\r\n" in text, "enc": enc}
 
     @staticmethod
-    def _write_text_meta(p: Path, text: str, bom: bool, crlf: bool) -> None:
-        """按原有 BOM/换行风格写回；新文件统一 LF、无 BOM。"""
-        if crlf:
+    def _write_text_meta(p: Path, text: str, meta: dict) -> None:
+        """按原有 BOM/换行风格/编码写回；新文件统一 LF、无 BOM、UTF-8。
+        新内容超出原编码表示范围（如 GBK 文件加入 emoji）→ 整文件升级为 UTF-8：
+        宁可转码也不静默丢字，读回时自动识别。"""
+        if meta.get("crlf"):
             text = text.replace("\r\n", "\n").replace("\n", "\r\n")
-        data = text.encode("utf-8")
+        enc = meta.get("enc") or "utf-8"
+        try:
+            data = text.encode(enc)
+        except (UnicodeEncodeError, LookupError):
+            data = text.encode("utf-8")
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(_BOM + data if bom else data)
+        p.write_bytes(_BOM + data if meta.get("bom") else data)
 
     @staticmethod
     def _py_check(p: Path, text: str) -> None:
@@ -558,7 +590,7 @@ class Toolset:
         # 钳制非法输入（模型可能传 0/负数，负切片会给出错误结果而不是报错）
         offset = max(1, int(offset or 1))
         limit = max(1, int(limit or 2000))
-        text, bom, _ = self._read_text_meta(p)
+        text, _meta = self._read_text_meta(p)
         self._seen[p] = p.stat().st_mtime_ns
         self.read_keys.add(f"read:{p.as_posix()}:{offset}")   # 探索进度：新区域才算新
         lines = text.splitlines()
@@ -591,10 +623,10 @@ class Toolset:
                 return guard
         self._py_check(p, content)
         existed = p.exists()
-        bom = crlf = False
+        meta = {"bom": False, "crlf": False, "enc": "utf-8"}
         old_bytes = p.read_bytes() if existed else None
         if existed:
-            _, bom, crlf = self._read_text_meta(p)
+            _, meta = self._read_text_meta(p)
         if self.role == "main":
             old_text = old_bytes.decode("utf-8", "replace") if old_bytes else ""
             rejected = self._diff_review(p, old_text, content)
@@ -602,7 +634,7 @@ class Toolset:
                 return rejected
         with _file_lock(p):                   # 与 edit_file 同规则：同文件写入串行化
             snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
-            self._write_text_meta(p, content, bom, crlf)
+            self._write_text_meta(p, content, meta)
             self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1
         self._note_change(p)
@@ -635,7 +667,7 @@ class Toolset:
             conflict = self._mtime_conflict(p)
             if conflict:
                 return conflict
-            text, bom, crlf = self._read_text_meta(p)
+            text, meta = self._read_text_meta(p)
             norm = text.replace("\r\n", "\n")
 
             # 输入容错（对齐正版 prepareEditArguments：模型可能把 edits 发成
@@ -701,7 +733,7 @@ class Toolset:
                 if rejected:
                     return rejected
             snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
-            self._write_text_meta(p, candidate, bom, crlf)
+            self._write_text_meta(p, candidate, meta)
             self._seen[p] = p.stat().st_mtime_ns
             self.file_changes += 1
             self._note_change(p)
@@ -934,31 +966,154 @@ class Toolset:
                 pass
         return result
 
-    def repo_map(self) -> str:
-        """仓库总览：文件树（含大小）+ Python 顶层符号索引。规划检索时先用这个。"""
-        rows, py_files = [], []
-        for p in sorted(self.root.glob("**/*")):
-            if not p.is_file() or not self._searchable(p):
+    def _iter_files(self, limit: int = 20000):
+        """遍历根目录内可搜索的文件：(Path, 相对posix路径)。
+        os.walk + 目录剪枝（node_modules/.git 等不进入）——替代
+        root.glob("**/*") 先物化整棵树、连忽略目录也 stat 一遍的行为。"""
+        ignored = IGNORE_DIRS | ({"workspace"} if self.role == "main" else set())
+        count = 0
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in ignored
+                and not any(fnmatch.fnmatch(d, pat) for pat in self._extra_ignores))
+            rel_dir = Path(dirpath).relative_to(self.root)
+            for name in sorted(filenames):
+                p = Path(dirpath) / name
+                if self._searchable(p):
+                    count += 1
+                    if count > limit:
+                        return
+                    yield p, (rel_dir / name).as_posix()
+
+    def _py_index(self):
+        """Python 符号与导入索引（stdlib ast，零依赖），按 mtime 增量缓存。
+        返回 {rel: {"mtime", "symbols": [(行号, 类型, 名称), ...], "imports": [模块名]}}。"""
+        idx = self._py_index_cache
+        out, scanned = {}, 0
+        for p, rel in self._iter_files():
+            if p.suffix != ".py":
                 continue
-            rel = p.relative_to(self.root).as_posix()
-            size = p.stat().st_size
-            rows.append(f"{rel} ({size // 1024}KB)" if size >= 1024 else f"{rel} ({size}B)")
-            if p.suffix == ".py" and len(py_files) < 60:
-                py_files.append((p, rel))
-            if len(rows) >= 200:
-                rows.append("[文件过多，仅显示前 200 个；请用 glob_files/grep 缩小范围]")
+            if scanned >= self._PY_INDEX_CAP:
                 break
-        sym_lines = []
-        for p, rel in py_files:
-            if p.stat().st_size > 200_000:
+            try:
+                st = p.stat()
+            except OSError:
                 continue
-            syms = re.findall(r"^(?:class|def)\s+(\w+)",
-                              p.read_text(encoding="utf-8", errors="ignore"), re.M)
-            if syms:
-                sym_lines.append(f"{rel}: {', '.join(syms[:15])}")
+            if st.st_size > self._SYM_FILE_CAP:
+                continue
+            cached = idx.get(rel)
+            if cached and cached["mtime"] == st.st_mtime_ns:
+                out[rel] = cached
+                scanned += 1
+                continue
+            try:
+                tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"),
+                                 filename=rel)
+            except (SyntaxError, ValueError, OSError):
+                continue                     # 语法错误/非 UTF-8 可忽略文件：不进索引
+            symbols, imports = [], []
+            for node in tree.body:           # 顶层符号（够导航；方法用 grep）
+                if isinstance(node, ast.ClassDef):
+                    symbols.append((node.lineno, "class", node.name))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    sig = ", ".join(a.arg for a in node.args.args)
+                    kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                    symbols.append((node.lineno, kind, f"{node.name}({sig})"))
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        imports.append(node.module)
+                    else:
+                        imports.extend(a.name for a in node.names)
+            rec = {"mtime": st.st_mtime_ns, "symbols": symbols[:40], "imports": imports}
+            idx[rel] = rec
+            out[rel] = rec
+            scanned += 1
+        return out
+
+    def repo_map(self) -> str:
+        """仓库总览：文件树（含大小）+ Python 符号索引（按被引用热度排序）。
+        规划检索时先用这个；查符号定义/引用用 find_symbol，非 Python 仓库看文件树。"""
+        rows, py_rels = [], []
+        for p, rel in self._iter_files():
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            rows.append(f"{rel} ({size // 1024}KB)" if size >= 1024 else f"{rel} ({size}B)")
+            if p.suffix == ".py":
+                py_rels.append(rel)
+            if len(rows) >= 200:
+                rows.append("[文件过多，仅显示前 200 个；请用 glob_files/grep/find_symbol 缩小范围]")
+                break
+        idx = self._py_index()
+        # 被引用热度：谁被项目里其他文件 import 得越多越靠前（PageRank 的廉价近似）
+        mod_map = {}
+        for rel in idx:
+            base = rel[:-3]
+            mod_map.setdefault(base.replace("/", "."), rel)
+            if base.endswith("/__init__"):
+                mod_map.setdefault(base[:-len("/__init__")].replace("/", "."), rel)
+        indeg = {rel: 0 for rel in idx}
+        for rel, rec in idx.items():
+            for m in rec["imports"]:
+                target = mod_map.get(m) or mod_map.get(m.rsplit(".", 1)[-1])
+                if target and target != rel:
+                    indeg[target] += 1
+        sym_lines = []
+        for rel, deg in sorted(indeg.items(), key=lambda kv: (-kv[1], kv[0]))[:40]:
+            syms = [f"{k} {name}" for _, k, name in idx[rel]["symbols"][:self._SYMS_PER_FILE]]
+            sym_lines.append(f"{rel}（被引用 {deg}）" + (": " + ", ".join(syms) if syms else ""))
         self.read_keys.add("repo_map")                   # 探索进度：首次总览算活跃
         return self._truncate("== 文件 ==\n" + "\n".join(rows)
-                              + "\n\n== Python 顶层符号 ==\n" + "\n".join(sym_lines))
+                              + "\n\n== Python 符号（按被引用热度） ==\n"
+                              + ("\n".join(sym_lines) or "（无 Python 符号——非 Python 仓库请看文件树）"))
+
+    def find_symbol(self, query: str) -> str:
+        """按名称查 Python 类/函数：定义（文件:行号 签名）+ 引用（文件:行号）。
+        ast 实现零依赖。跨文件改代码前先查引用，避免改漏调用方。"""
+        q = (query or "").strip().rstrip("()")
+        if not q:
+            raise ValueError("query 不能为空（如 find_symbol(\"build\")）")
+        self.read_keys.add(f"sym:{q}")
+        idx = self._py_index()
+        defs = [(rel, lineno, kind, name)
+                for rel, rec in idx.items()
+                for lineno, kind, name in rec["symbols"]
+                if name.split("(")[0] == q]
+        if not defs:                          # 精确未命中：子串兜底
+            defs = [(rel, lineno, kind, name)
+                    for rel, rec in idx.items()
+                    for lineno, kind, name in rec["symbols"]
+                    if q.lower() in name.lower()]
+        if not defs:
+            return (f"未找到符号 {q}（只索引各文件的顶层 class/def；"
+                    f"方法/变量请用 grep 定位）")
+        lines = [f"[定义] {rel}:{lineno} {kind} {name}"
+                 for rel, lineno, kind, name in defs[:10]]
+        rx = re.compile(r"\b" + re.escape(q) + r"\b")
+        refs = []
+        for p, rel in self._iter_files():
+            if p.suffix != ".py":
+                continue
+            try:
+                if p.stat().st_size > self._SYM_FILE_CAP:
+                    continue
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    refs.append(f"{rel}:{n}: {line.strip()[:160]}")
+                    if len(refs) >= 40:
+                        break
+            if len(refs) >= 40:
+                break
+        out = "\n".join(lines)
+        if refs:
+            out += "\n[引用]\n" + "\n".join(refs) + (
+                "\n[引用已达 40 条上限]" if len(refs) >= 40 else "")
+        return self._truncate(out)
 
     def glob_files(self, pattern: str) -> str:
         """按通配符查找文件名，如 *.py、src/**/*.ts。"""
@@ -1083,12 +1238,71 @@ class Toolset:
         text = redact(text)
         return f"[{role}] " + (text[:width] + "…" if len(text) > width else text)
 
+    def _rg_exe(self):
+        """定位 ripgrep：RG_PATH 环境变量 > PATH。有 rg 用 rg（快 10-100×，
+        天然遵守 .gitignore）；没有回退纯 Python 扫描——不引入硬依赖。"""
+        exe = os.environ.get("RG_PATH")
+        if exe and Path(exe).is_file():
+            return exe
+        return shutil.which("rg")
+
     def grep(self, pattern: str, glob: str = "**/*") -> str:
-        """用正则搜索文件内容，返回 文件:行号:该行内容。"""
+        """用正则搜索文件内容，返回 文件:行号:该行内容。本机装有 ripgrep 时
+        自动用 rg 加速（回退纯 Python；两者结果格式一致）。"""
         self.read_keys.add(f"grep:{pattern}")
         bad = self._check_glob_scope(glob)
         if bad:
             return bad
+        rg = self._rg_exe()
+        if rg:
+            out = self._grep_rg(rg, pattern, glob)
+            if out is not None:
+                return out
+        return self._grep_py(pattern, glob)
+
+    def _grep_rg(self, rg: str, pattern: str, glob: str):
+        """ripgrep 路径。pattern 用了 rust regex 不支持的语法（环视/反向引用等）
+        或 rg 失败时返回 None → 回退 Python 实现。"""
+        cmd = [rg, "--line-number", "--no-heading", "--color", "never",
+               "--hidden", "--max-filesize", "2M", "--max-columns", "300",
+               "--glob", glob]
+        for d in sorted(IGNORE_DIRS):
+            cmd += ["--glob", f"!**/{d}/**"]
+        cmd += ["-e", pattern, "."]
+        try:
+            kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
+                      "errors": "replace", "timeout": 30, "cwd": self.root,
+                      "env": _child_env()}
+            if os.name == "nt":           # GUI 进程里不能闪控制台窗口
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            proc = subprocess.run(cmd, **kwargs)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode not in (0, 1):     # 0=有匹配 1=无匹配 2+=错误
+            return None
+        if proc.returncode == 1:
+            return "没有匹配"
+        hits = []
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) < 3:
+                continue
+            rel, n, content = parts[0], parts[1], parts[2]
+            try:                              # rg 已遵守 .gitignore，这里再过一遍
+                if not self._searchable(self.root / rel):  # 工具级忽略（.env 等）
+                    continue
+            except (ValueError, OSError):
+                continue
+            hits.append((rel, n, content))
+        hits.sort(key=lambda t: (t[0], t[1]))  # 与 Python 路径的 文件序+行序 对齐
+        results = [f"{rel}:{n}: {c.strip()[:200]}" for rel, n, c in hits[:100]]
+        if not results:
+            return "没有匹配"
+        return self._truncate("\n".join(results)
+                              + ("\n[结果已达 100 条上限]" if len(hits) > 100 else ""))
+
+    def _grep_py(self, pattern: str, glob: str) -> str:
+        """纯 Python 扫描兜底（无 ripgrep 时）。"""
         rx = re.compile(pattern)
         results = []
         for p in sorted(self.root.glob(glob)):
@@ -1105,6 +1319,92 @@ class Toolset:
             except OSError:
                 continue
         return self._truncate("\n".join(results)) if results else "没有匹配"
+
+    # ---------- web_fetch（查文档：只读 GET，白名单 + SSRF 防护） ----------
+
+    _PRIVATE_HOST = re.compile(
+        r"^(localhost$|0\.0\.0\.0$|127\.|10\.|192\.168\.|169\.254\.|"
+        r"172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)", re.IGNORECASE)
+
+    def _web_allowed_host(self, host: str):
+        """返回 None=放行（公网且在白名单体系内），否则返回拒绝原因。
+        解析后的 IP 再查一遍私网/环回/链路本地——防 DNS 指向内网（SSRF）。"""
+        import ipaddress as _ip
+        host = (host or "").lower().strip()
+        if not host or self._PRIVATE_HOST.match(host):
+            return f"拒绝访问私网/环回地址（SSRF 防护）: {host}"
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return f"域名解析失败: {host}"
+        for info in infos:
+            try:
+                ip = _ip.ip_address(info[4][0])
+            except ValueError:
+                continue
+            if (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast):
+                return f"拒绝访问私网地址（SSRF 防护）: {host} → {ip}"
+        if config.ALLOW_NETWORK:
+            return None
+        allow = [s.lower() for s in (config.WEB_ALLOW + config.NET_ALLOW) if s]
+        if not allow:
+            return ("联网白名单未配置：在 .env 设 WEB_ALLOW=docs.python.org,github.com"
+                    "（或 ALLOW_NETWORK=1 放开全部公网）")
+        if any(host == a or host.endswith("." + a) for a in allow):
+            return None
+        return f"域名不在白名单（WEB_ALLOW/NET_ALLOW）: {host}"
+
+    @staticmethod
+    def _strip_html(html_text: str) -> str:
+        """粗粒度 HTML → 纯文本：去 script/style、块级标签转换行、实体反转义。
+        专门为喂给模型（查文档）服务，不做完整 DOM 解析。"""
+        html_text = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", html_text)
+        html_text = re.sub(r"(?is)<br\s*/?>|</(p|div|li|h[1-6]|tr|table|pre|section|article)>",
+                           "\n", html_text)
+        html_text = re.sub(r"(?s)<[^>]+>", " ", html_text)
+        html_text = _htmllib.unescape(html_text)
+        out, blank = [], 0
+        for ln in html_text.splitlines():
+            ln = ln.strip()
+            blank = blank + 1 if not ln else 0
+            if blank > 1:
+                continue
+            out.append(ln)
+        return "\n".join(out).strip()
+
+    def web_fetch(self, url: str, max_chars: int = None) -> str:
+        """抓取网页/接口转纯文本（只读 GET）。查官方文档/库用法/报错页用；
+        域名受 WEB_ALLOW/NET_ALLOW 白名单与 SSRF 防护约束，结果脱敏并截断。"""
+        url = (url or "").strip()
+        if not re.match(r"^https?://", url):
+            return "URL 必须以 http:// 或 https:// 开头"
+        host = urllib.parse.urlsplit(url).hostname or ""
+        deny = self._web_allowed_host(host)
+        if deny:
+            journal.log_event(self.name, "web_fetch", root=self.root,
+                              url=url[:200], result="refused")
+            return deny
+        limit = min(max(500, int(max_chars or config.OUTPUT_LIMIT)), 50_000)
+        req = urllib.request.Request(url, headers={"User-Agent": "jm", "Accept": "*/*"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                raw = resp.read(2_000_000)            # 硬上限 2MB，防超大响应
+                m = re.search(r"charset=([\w-]+)", ctype)
+                text = raw.decode(m.group(1) if m else "utf-8", "replace")
+        except Exception as e:
+            journal.log_event(self.name, "web_fetch", root=self.root,
+                              url=url[:200], ok=False, error=str(e)[:120])
+            return f"抓取失败: {type(e).__name__}: {str(e)[:160]}"
+        if "html" in ctype or text.lstrip()[:1] == "<":
+            text = self._strip_html(text)
+        out = redact(text)
+        self.read_keys.add(f"web_fetch:{url[:120]}")  # 探索进度
+        journal.log_event(self.name, "web_fetch", root=self.root,
+                          url=url[:200], out_chars=min(len(out), limit))
+        note = "" if len(out) <= limit else f"\n…（已截断，原文约 {len(out)} 字符）"
+        return f"[{url[:120]}]\n" + out[:limit] + note
 
     # ---------- 注册表 ----------
 
@@ -1155,6 +1455,18 @@ class Toolset:
                 "何时不用：按文件名找用 glob_files",
                 {"pattern": {"type": "string"}, "glob": {"type": "string"}},
                 self.grep),
+            "find_symbol": (
+                "按名称查 Python 类/函数的定义与引用（文件:行号 签名）。"
+                "何时用：跨文件修改前确认影响面、找调用方/被调方；"
+                "何时不用：按内容模糊搜用 grep；方法名也走 grep",
+                {"query": {"type": "string"}},
+                self.find_symbol),
+            "web_fetch": (
+                "抓取网页/文档为纯文本（只读 GET）。何时用：查官方文档、库用法、"
+                "报错页；域名须在 WEB_ALLOW/NET_ALLOW 白名单内，私网地址一律拒绝；"
+                "何时不用：代码库内的问题（用 grep/find_symbol）",
+                {"url": {"type": "string"}, "max_chars": {"type": "integer"}},
+                self.web_fetch),
             "update_plan": (
                 "提交完整计划列表（每次都必须给全部步骤，不是增量）。"
                 "每步 {step, status}，status ∈ pending/in_progress/completed，"
@@ -1175,7 +1487,8 @@ class Toolset:
                 self.search_history),
         }
         # readonly（含计划模式）：只读工具 + update_plan（计划文件是状态不是代码）
-        names = (["read_file", "glob_files", "grep", "repo_map", "update_plan"]
+        names = (["read_file", "glob_files", "grep", "repo_map", "find_symbol",
+                  "web_fetch", "update_plan"]
                  if self.role == "readonly" else list(all_tools))
         registry = {n: all_tools[n] for n in names}
         schemas = [{
@@ -1196,7 +1509,7 @@ class Toolset:
 
 # schema 中有默认值的可选参数（不必出现在 required 里）
 _OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob",
-                    "old_string", "new_string", "edits"}
+                    "old_string", "new_string", "edits", "max_chars"}
 
 # 同文件写入串行化（对齐 pi.dev file-mutation-queue：同文件排队，不同文件并行）
 _file_locks: dict = {}
