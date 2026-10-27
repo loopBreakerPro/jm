@@ -24,9 +24,32 @@ echo "== 1/3 关闭运行中的 jm.exe =="
 taskkill //F //IM jm.exe 2>/dev/null || true
 sleep 2
 
+# 打包 ripgrep（grep 加速 10-100×，编程场景最高频工具）。vendor/rg.exe 已存在则跳过；
+# 下载失败则不带 rg 构建（grep 回退纯 Python，功能不受影响）。rg 双许可 MIT/Unlicense。
+RG_BIN="vendor/rg.exe"
+if [ "${SKIP_RG:-0}" != "1" ] && [ ! -f "$RG_BIN" ]; then
+  echo "== 获取 ripgrep（随包分发）=="
+  mkdir -p vendor
+  RG_VER=14.1.1
+  RG_URL="https://github.com/BurntSushi/ripgrep/releases/download/${RG_VER}/ripgrep-${RG_VER}-x86_64-pc-windows-msvc.zip"
+  if curl -sL "$RG_URL" -o vendor/rg.zip; then
+    "$PY" -c "import zipfile; z=zipfile.ZipFile('vendor/rg.zip'); \
+      open('vendor/rg.exe','wb').write([z.read(n) for n in z.namelist() if n.endswith('rg.exe')][0])" \
+      && rm -f vendor/rg.zip && echo "✓ 已获取 rg.exe（$(stat -c%s vendor/rg.exe 2>/dev/null || echo ?) 字节）"
+  else
+    echo "⚠ 下载失败，本次构建不带 rg（grep 回退纯 Python）"
+    rm -f vendor/rg.zip
+  fi
+fi
+
 echo "== 2/3 构建 =="
+RG_ARG=()
+if [ -f "$RG_BIN" ]; then
+  RG_ARG=(--add-binary "$RG_BIN;.")
+fi
 "$PY" -m PyInstaller --onefile --windowed --name jm \
   --collect-all jiter \
+  "${RG_ARG[@]}" \
   --distpath dist-new --workpath build-new app.py --noconfirm > ._build.log 2>&1 \
   || { echo "构建失败:"; tail -5 ._build.log; rm -f ._build.log; exit 1; }
 

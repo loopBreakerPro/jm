@@ -26,6 +26,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -41,6 +42,53 @@ from redact import redact, scan_secrets
 IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__",
                ".venv", "venv", ".idea", ".vscode", "dist", "build", ".pytest_cache",
                "sessions", "logs", "snapshots"}
+
+# 只读工具白名单：这些工具无副作用（不写文件、不改状态），可在同一轮内并发执行。
+# 写工具（write_file/edit_file/run_command/update_plan 等）不在此列，严格串行。
+READONLY_TOOLS = frozenset({
+    "read_file", "glob_files", "grep", "repo_map", "find_symbol", "web_fetch",
+})
+
+
+def _module_of(rel: str) -> str:
+    """posix 相对路径（.py）→ 模块点分名。__init__.py 归并到其包。"""
+    base = rel[:-3]
+    if base.endswith("/__init__"):
+        base = base[:-len("/__init__")]
+    return base.replace("/", ".")
+
+
+def _package_of(rel: str) -> str:
+    """文件所在包的点分名（顶层模块返回空串）。"""
+    parts = rel.split("/")
+    return ".".join(parts[:-1])
+
+
+def _resolve_imports(node, rel: str) -> list:
+    """把一个顶层 Import/ImportFrom 节点解析为「绝对模块名」列表。
+
+    相对导入（from . / from ..）按文件所在包折算——否则 from . import x 会被
+    记成孤立的 "x"，反向 import 图连不上边。"""
+    out = []
+    if isinstance(node, ast.Import):
+        out.extend(a.name for a in node.names)
+        return out
+    level = node.level
+    if level == 0:                       # 绝对导入：from a.b import c → "a.b"
+        if node.module:
+            out.append(node.module)
+        return out
+    parts = _package_of(rel).split(".") if _package_of(rel) else []
+    up = level - 1                       # level 1=当前包，2=上一级包…
+    base_parts = parts[:max(0, len(parts) - up)]
+    base = ".".join(base_parts)
+    if node.module:
+        out.append(f"{base}.{node.module}" if base else node.module)
+    else:                                # from . import x：x 是当前包内的子模块
+        for a in node.names:
+            if a.name != "*":
+                out.append(f"{base}.{a.name}" if base else a.name)
+    return out
 
 # 需要确认（main）/拦截（worker）的危险命令。
 # rm -rf 类用前瞻匹配"递归+强删"组合（开关任意顺序/合并/分离均可命中，
@@ -171,9 +219,36 @@ _WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
                   re.compile(r"^\.(jm|pi)/handoff\.md$"))
 _SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
                  "session.py", "journal.py", "redact.py", "diagnose.py",
-                 "requirements.txt"}
+                 "snapshot.py", "trust.py", "hooks.py", "mcp.py", "review.py",
+                 "handoff.py", "stdin_broker.py", "plan.py", "sandbox.py",
+                 "app.py"}
+# jm 自身安装目录（引擎源码所在目录）：requirements.txt 仅在此目录内受保护，
+# 普通项目的依赖清单应可正常更新（避免反向误伤）
+_ENGINE_DIR = Path(__file__).resolve().parent
 
 _BOM = b"\xef\xbb\xbf"
+
+
+def _guard_path(root: Path, p: Path, writing: bool):
+    """受保护路径检查（模块级，Toolset 与 team.integrate 共用）：不可变事实
+    （.git/会话/审计日志）与凭据（.env）。独立于模型输出的硬性规则。"""
+    rel = p.relative_to(root).as_posix()
+    if _ENV_FILE.search(rel):
+        return ("凭据文件 .env 禁止通过工具读写（密钥应放系统环境变量，"
+                "不放工作区），本次操作已拒绝")
+    if writing:
+        if any(rx.search(rel) for rx in _WRITE_BLOCKED):
+            return f"受保护路径，禁止修改: {rel}（版本库内部/会话/审计日志是不可变事实）"
+        if config.PROTECT_SELF:
+            # 只在 jm 自身源码目录内保护：按文件名匹配会误伤用户项目里
+            # 同名文件（app.py/config.py 是超常见文件名）
+            if p.name in _SELF_SOURCES and root.resolve() == _ENGINE_DIR:
+                return (f"受保护路径: {p.name} 是智能体自身源码，禁止修改"
+                        f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
+            if p.name == "requirements.txt" and root.resolve() == _ENGINE_DIR:
+                return (f"受保护路径: requirements.txt 是智能体自身依赖清单，禁止修改"
+                        f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
+    return None
 
 
 def split_hunks(diff_lines):
@@ -248,6 +323,14 @@ def apply_hunks(old_text: str, new_text: str, hunks: list, sel: str):
         start = old_start - 1
         result[start:start + old_count] = replacement
     return "\n".join(result)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁自动重定向：web_fetch 必须手动逐跳复检 SSRF，不能靠 urlopen 静默跟随
+    （否则公网白名单域一跳 302 到 169.254.169.254 / 内网就直通）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _confirm(prompt: str) -> bool:
@@ -390,6 +473,7 @@ class Toolset:
         self._cmd_streak = None      # (命令, 连续次数)：重复副作用幂等警示依据
         self._seen = {}
         self._py_index_cache = {}    # rel -> {"mtime","symbols","imports"}（ast 符号索引）
+        self._py_index_lock = threading.Lock()   # 只读并行下，_py_index 缓存写入串行化
         self._bg_tasks = {}          # task_id -> {"proc","cmd","out"}（后台任务）
         self._bg_lock = threading.Lock()
         self._bg_seq = 0
@@ -587,17 +671,7 @@ class Toolset:
     def _guard_paths(self, p: Path, writing: bool):
         """受保护路径：不可变事实（.git/会话/审计日志）与凭据（.env）。
         这是独立于模型输出的硬性规则，模型说什么都不能越过。"""
-        rel = p.relative_to(self.root).as_posix()
-        if _ENV_FILE.search(rel):
-            return ("凭据文件 .env 禁止通过工具读写（密钥应放系统环境变量，"
-                    "不放工作区），本次操作已拒绝")
-        if writing:
-            if any(rx.search(rel) for rx in _WRITE_BLOCKED):
-                return f"受保护路径，禁止修改: {rel}（版本库内部/会话/审计日志是不可变事实）"
-            if config.PROTECT_SELF and p.name in _SELF_SOURCES:
-                return (f"受保护路径: {p.name} 是智能体自身源码，禁止修改"
-                        f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
-        return None
+        return _guard_path(self.root, p, writing)
 
     # ---------- 文件读写（换行符/BOM/编码保持） ----------
 
@@ -648,6 +722,24 @@ class Toolset:
             compile(text, str(p), "exec")
         except SyntaxError as e:
             raise ValueError(f"语法校验未通过（未写入）：第 {e.lineno} 行 {e.msg}；请修正后重试")
+
+    @staticmethod
+    def _closest_edit_hint(text: str, old: str) -> str:
+        """old_string 未命中时，用首行探针在文件里找最接近的片段，附到报错里。
+        省模型一次 read_file 往返（对长上下文任务是实打实的 token 节省）。
+        阈值 0.6，命中才提示——避免噪声。"""
+        try:
+            probe = next((ln for ln in old.splitlines() if ln.strip()), "")
+            if not probe:
+                return ""
+            lines = text.splitlines()
+            match = difflib.get_close_matches(probe, lines, n=1, cutoff=0.6)
+            if not match:
+                return ""
+            lineno = lines.index(match[0]) + 1
+            return f"是否想编辑的是第 {lineno} 行附近（相似片段）？"
+        except Exception:
+            return ""
 
     def _file_guard(self, p: Path, for_edit: bool):
         """二进制一律拒；编辑时超大文件拒（读取由 read_file 自行提示分段）。"""
@@ -701,6 +793,21 @@ class Toolset:
         """当前「未解决」的静态诊断（rel_path -> 诊断文本）。诊断随每次编辑
         重新计算，被修好的文件会自动移出；收尾闸门据此兜底提醒模型。"""
         return dict(self._diag_state)
+
+    def _verify_on_edit(self, p: Path) -> str:
+        """VERIFY_ON_EDIT=1 时，源码（非测试）编辑落盘后立刻跑受影响的测试，
+        把结果附到工具返回——让错误反馈不滞后一整轮（收尾闸门才有测试太晚）。
+        默认关（每编辑一次跑测试太慢，属显式 opt-in）。"""
+        if not config.VERIFY_ON_EDIT:
+            return ""
+        if p.suffix.lower() != ".py" or _TEST_FILE.search(p.name):
+            return ""
+        if not self.ensure_verify_state()["framework"]:
+            return ""
+        try:
+            return "\n[自动校验]\n" + self.verify()
+        except Exception as e:
+            return f"\n[自动校验] verify 运行失败: {type(e).__name__}: {e}"
 
     def _cmd_env(self) -> dict:
         """命令子进程环境：净化 + 强制 Python 子进程输出 UTF-8。"""
@@ -948,6 +1055,12 @@ class Toolset:
             if partial is not None:
                 content = partial                 # 逐块接受：只写入选中的 hunks
                 self._py_check(p, content)        # 部分接受后的内容同样要语法复检
+        if existed:
+            # 审批可能长时间阻塞（GUI 等人点按钮），期间用户手改文件会被静默覆盖；
+            # 写盘前最后复查一次 mtime，防竞态覆盖外部改动
+            conflict = self._mtime_conflict(p)
+            if conflict:
+                return conflict
         with _file_lock(p):                   # 与 edit_file 同规则：同文件写入串行化
             snap = snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
             self._write_text_meta(p, content, meta)
@@ -961,6 +1074,7 @@ class Toolset:
         if hits:
             note = f"\n⚠ 写入内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
         note += self._diagnose_after_edit(p)
+        note += self._verify_on_edit(p)
         return f"已写入 {p}（{len(content)} 字符）{note}"
 
     def edit_file(self, path: str, old_string: str = None, new_string: str = None,
@@ -1021,6 +1135,7 @@ class Toolset:
                 if c == 0:
                     raise ValueError(f"edits[{i}].old_string 未在文件中找到"
                                      f"（{len(norm_edits)} 处编辑全部未应用）。"
+                                     f"{self._closest_edit_hint(norm, o)}"
                                      f"请先 read_file 确认原文（注意缩进和空格）")
                 if c > 1:
                     raise ValueError(f"edits[{i}].old_string 出现 {c} 次"
@@ -1053,6 +1168,11 @@ class Toolset:
                 if partial is not None:
                     candidate = partial             # 逐块接受：只写入选中的 hunks
                     self._py_check(p, candidate)    # 部分接受后的内容同样要语法复检
+            # 审批可能长时间阻塞（GUI 等人点按钮），期间外部改动会被静默覆盖；
+            # 写盘前最后复查一次 mtime，防竞态覆盖
+            conflict = self._mtime_conflict(p)
+            if conflict:
+                return conflict
             snap = snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
             self._write_text_meta(p, candidate, meta)
             self._seen[p] = p.stat().st_mtime_ns
@@ -1066,6 +1186,7 @@ class Toolset:
                 note = (f"\n⚠ 新增内容疑似包含敏感信息"
                         f"（{','.join(sorted(set(hits)))}），请确认是否必要")
             note += self._diagnose_after_edit(p)
+            note += self._verify_on_edit(p)
             return f"已在 {p} 替换 {len(matches)} 处（单次原子写入）{note}"
 
     @staticmethod
@@ -1094,6 +1215,20 @@ class Toolset:
         for t in self._delete_targets(cmd):
             if "%" in t:
                 return (f"已拦截：删除目标含未展开的环境变量，实际位置无法校验: {t}")
+            # 通配符：Path 不展开 *?[，del *.py 会被 shell 展开后真删，但这里
+            # 若不展开则零快照、--undo 救不回。需 glob 展开后逐实体备份。
+            if any(ch in t for ch in "*?["):
+                expanded = self._expand_delete_glob(t)
+                if expanded is None:
+                    return (f"已拦截：删除通配符目标展开失败或越界（{self.name} 只能删除 "
+                            f"{self.root} 内的文件）: {t}")
+                for gtp in expanded:
+                    rel = gtp.relative_to(self.root).as_posix()
+                    if gtp.is_dir():
+                        snapshot.save_dir(self.root, rel)
+                    elif gtp.is_file():
+                        snapshot.save(self.root, rel, gtp.read_bytes())
+                continue
             tp = Path(t)
             tp = (self.root / tp).resolve() if not tp.is_absolute() else tp.resolve()
             if tp == self.root or self.root not in tp.parents:
@@ -1105,6 +1240,21 @@ class Toolset:
             elif tp.is_file():
                 snapshot.save(self.root, rel, tp.read_bytes())
         return None
+
+    def _expand_delete_glob(self, t: str):
+        """展开通配符删除目标并逐个校验界内。返回界内绝对路径列表；
+        展开为空或含越界项返回 None（fail-closed 拒绝，宁可不删不备份）。"""
+        try:
+            matches = sorted(self.root.glob(t))
+        except (ValueError, NotImplementedError, OSError):
+            return None
+        out = []
+        for m in matches:
+            m = m.resolve()
+            if m == self.root or self.root not in m.parents:
+                return None
+            out.append(m)
+        return out if out else None
 
     def _guard_redirects(self, cmd: str):
         """shell 重定向目标：写出根目录的拒绝；界内目标执行前先快照（含新建，
@@ -1322,48 +1472,47 @@ class Toolset:
 
     def _py_index(self):
         """Python 符号与导入索引（stdlib ast，零依赖），按 mtime 增量缓存。
-        返回 {rel: {"mtime", "symbols": [(行号, 类型, 名称), ...], "imports": [模块名]}}。"""
-        idx = self._py_index_cache
-        out, scanned = {}, 0
-        for p, rel in self._iter_files():
-            if p.suffix != ".py":
-                continue
-            if scanned >= self._PY_INDEX_CAP:
-                break
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if st.st_size > self._SYM_FILE_CAP:
-                continue
-            cached = idx.get(rel)
-            if cached and cached["mtime"] == st.st_mtime_ns:
-                out[rel] = cached
+        返回 {rel: {"mtime", "symbols": [(行号, 类型, 名称), ...], "imports": [模块名]}}。
+        imports 是「解析后的绝对模块名」（相对导入已折算），供反向 import 图使用。"""
+        with self._py_index_lock:          # 只读并行下，缓存写入串行化
+            idx = self._py_index_cache
+            out, scanned = {}, 0
+            for p, rel in self._iter_files():
+                if p.suffix != ".py":
+                    continue
+                if scanned >= self._PY_INDEX_CAP:
+                    break
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.st_size > self._SYM_FILE_CAP:
+                    continue
+                cached = idx.get(rel)
+                if cached and cached["mtime"] == st.st_mtime_ns:
+                    out[rel] = cached
+                    scanned += 1
+                    continue
+                try:
+                    tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"),
+                                     filename=rel)
+                except (SyntaxError, ValueError, OSError):
+                    continue             # 语法错误/非 UTF-8 可忽略文件：不进索引
+                symbols, imports = [], []
+                for node in tree.body:   # 顶层符号（够导航；方法用 grep）
+                    if isinstance(node, ast.ClassDef):
+                        symbols.append((node.lineno, "class", node.name))
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        sig = ", ".join(a.arg for a in node.args.args)
+                        kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                        symbols.append((node.lineno, kind, f"{node.name}({sig})"))
+                    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                        imports.extend(_resolve_imports(node, rel))
+                rec = {"mtime": st.st_mtime_ns, "symbols": symbols[:40], "imports": imports}
+                idx[rel] = rec
+                out[rel] = rec
                 scanned += 1
-                continue
-            try:
-                tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"),
-                                 filename=rel)
-            except (SyntaxError, ValueError, OSError):
-                continue                     # 语法错误/非 UTF-8 可忽略文件：不进索引
-            symbols, imports = [], []
-            for node in tree.body:           # 顶层符号（够导航；方法用 grep）
-                if isinstance(node, ast.ClassDef):
-                    symbols.append((node.lineno, "class", node.name))
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    sig = ", ".join(a.arg for a in node.args.args)
-                    kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-                    symbols.append((node.lineno, kind, f"{node.name}({sig})"))
-                elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                    if isinstance(node, ast.ImportFrom) and node.module:
-                        imports.append(node.module)
-                    else:
-                        imports.extend(a.name for a in node.names)
-            rec = {"mtime": st.st_mtime_ns, "symbols": symbols[:40], "imports": imports}
-            idx[rel] = rec
-            out[rel] = rec
-            scanned += 1
-        return out
+            return out
 
     def repo_map(self) -> str:
         """仓库总览：文件树（含大小）+ Python 符号索引（按被引用热度排序）。
@@ -1384,10 +1533,7 @@ class Toolset:
         # 被引用热度：谁被项目里其他文件 import 得越多越靠前（PageRank 的廉价近似）
         mod_map = {}
         for rel in idx:
-            base = rel[:-3]
-            mod_map.setdefault(base.replace("/", "."), rel)
-            if base.endswith("/__init__"):
-                mod_map.setdefault(base[:-len("/__init__")].replace("/", "."), rel)
+            mod_map.setdefault(_module_of(rel), rel)
         indeg = {rel: 0 for rel in idx}
         for rel, rec in idx.items():
             for m in rec["imports"]:
@@ -1514,11 +1660,35 @@ class Toolset:
         return ""
 
     def _affected_tests(self) -> list:
-        """改动模块 → 测试文件的粗映射：测试文件文本中引用了改动模块名/路径。
-        映射为空返回 []（verify 退回全量）。"""
+        """改动模块 → 测试文件的映射。优先用反向 import 图（精度高、能过滤
+        "改了没人 import 的死代码"）；命中为空时回退子串匹配（覆盖动态导入/
+        字符串模块名等 import 图看不见的场景）。映射为空返回 []（verify 退回全量）。"""
         changed = sorted(self.changed_paths)
         if not changed:
             return []
+        out = []
+        # 1) 反向 import 图：改动模块 → 导入它的文件 → 其中的测试文件
+        changed_mods = {_module_of(rel) for rel in changed if rel.endswith(".py")}
+        importers = {}
+        for rel, rec in self._py_index().items():
+            for m in rec["imports"]:
+                importers.setdefault(m, []).append(rel)
+        graph_hits = set()
+        for m in changed_mods:
+            for rel in importers.get(m, []):
+                if _TEST_FILE.search(rel):
+                    graph_hits.add(rel)
+        # 改动本身就是测试文件 → 直接跑它（import 图里没人 import 测试）
+        for rel in changed:
+            if rel.endswith(".py") and _TEST_FILE.search(rel):
+                graph_hits.add(rel)
+        if graph_hits:
+            for rel in sorted(graph_hits):
+                out.append(self.root / rel)
+                if len(out) >= 20:
+                    break
+            return out
+        # 2) 兜底：子串匹配（测试文件文本里出现改动模块名/路径）
         needles = set()
         for rel in changed:
             base = rel.rsplit(".", 1)[0]
@@ -1531,7 +1701,6 @@ class Toolset:
                 candidates.append(p)
                 if len(candidates) >= 60:
                     break
-        out = []
         for p in candidates:
             try:
                 if p.stat().st_size > self._SYM_FILE_CAP:
@@ -1558,9 +1727,11 @@ class Toolset:
         return sys.executable
 
     def verify(self, paths=None) -> str:
-        """运行受当前改动影响的测试并返回输出。映射规则：测试文件文本里引用了
-        改动模块名/路径；映射为空跑全量。测试通过会推进"验证点"——
-        收尾闸门据此判断是否存在未验证的编辑。"""
+        """运行受当前改动影响的测试并返回输出。映射规则：反向 import 图定位
+        「改动模块 → 导入它的测试文件」，映射为空跑全量。测试通过会推进"验证点"——
+        收尾闸门据此判断是否存在未验证的编辑。
+        pytest 用 -x --tb=short -q：失败即停 + 短栈，失败段落在输出尾部，
+        _truncate 保尾即保留精准失败点，不被几千行 passed 噪声淹没。"""
         st = self.ensure_verify_state()
         if not st["framework"]:
             return ("未检测到测试框架（pytest/npm）。有测试就建 tests/ 目录或 "
@@ -1577,9 +1748,9 @@ class Toolset:
             cmd = "npm test"
         elif targets:
             quoted = " ".join(f'"{t.relative_to(self.root).as_posix()}"' for t in targets)
-            cmd = f'"{py}" -m pytest {quoted} -q'
+            cmd = f'"{py}" -m pytest {quoted} -q -x --tb=short'
         else:
-            cmd = f'"{py}" -m pytest -q'
+            cmd = f'"{py}" -m pytest -q -x --tb=short'
         # 走 run_command：防护/日志/超时/测试运行摘要/验证点更新全部复用
         return f"[verify] {cmd}\n" + self.run_command(cmd)
 
@@ -1693,11 +1864,23 @@ class Toolset:
         return f"[{role}] " + (text[:width] + "…" if len(text) > width else text)
 
     def _rg_exe(self):
-        """定位 ripgrep：RG_PATH 环境变量 > PATH。有 rg 用 rg（快 10-100×，
-        天然遵守 .gitignore）；没有回退纯 Python 扫描——不引入硬依赖。"""
+        """定位 ripgrep：RG_PATH 环境变量 > 随包分发目录 > PATH。
+        有 rg 用 rg（快 10-100×，天然遵守 .gitignore）；没有回退纯 Python 扫描——
+        不引入硬依赖。随包分发的 rg 在 exe 同目录或 PyInstaller 解包目录（_MEIPASS）。"""
         exe = os.environ.get("RG_PATH")
         if exe and Path(exe).is_file():
             return exe
+        name = "rg.exe" if os.name == "nt" else "rg"
+        bases = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bases.append(Path(meipass))
+        if getattr(sys, "frozen", False):
+            bases.append(Path(sys.executable).parent)
+        for base in bases:
+            cand = base / name
+            if cand.is_file():
+                return str(cand)
         return shutil.which("rg")
 
     def grep(self, pattern: str, glob: str = "**/*") -> str:
@@ -1840,13 +2023,38 @@ class Toolset:
                               url=url[:200], result="refused")
             return deny
         limit = min(max(500, int(max_chars or config.OUTPUT_LIMIT)), 50_000)
-        req = urllib.request.Request(url, headers={"User-Agent": "jm", "Accept": "*/*"})
+        opener = urllib.request.build_opener(_NoRedirectHandler)
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            current = url
+            ctype = ""
+            text = ""
+            for _hop in range(6):                  # 最多 5 跳，防重定向环
+                req = urllib.request.Request(current,
+                                             headers={"User-Agent": "jm", "Accept": "*/*"})
+                try:
+                    resp = opener.open(req, timeout=20)
+                except urllib.request.HTTPError as e:
+                    if e.code in (301, 302, 303, 307, 308):
+                        loc = e.headers.get("Location") or ""
+                        if not loc:
+                            return "抓取失败: 重定向缺少 Location 头"
+                        current = urllib.parse.urljoin(current, loc)
+                        nh = urllib.parse.urlsplit(current).hostname or ""
+                        deny = self._web_allowed_host(nh)   # SSRF 逐跳复检
+                        if deny:
+                            journal.log_event(self.name, "web_fetch", root=self.root,
+                                              url=url[:200], result="refused",
+                                              redirect=current[:200])
+                            return f"重定向目标被拒（SSRF 防护）: {deny}"
+                        continue
+                    raise                               # 其他 HTTP 错误交给外层兜底
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 raw = resp.read(2_000_000)            # 硬上限 2MB，防超大响应
                 m = re.search(r"charset=([\w-]+)", ctype)
                 text = raw.decode(m.group(1) if m else "utf-8", "replace")
+                break
+            else:
+                return "抓取失败: 重定向次数过多"
         except Exception as e:
             journal.log_event(self.name, "web_fetch", root=self.root,
                               url=url[:200], ok=False, error=str(e)[:120])

@@ -21,10 +21,14 @@
 """
 import ast
 import builtins
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import config
 
 _BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__",
                                   "__spec__", "__loader__", "__builtins__"}
@@ -281,6 +285,43 @@ def _find_pyright():
 def diagnose_after_edit(root, rel_path: str) -> str:
     """write_file/edit_file 落盘后的统一入口：按扩展名分发诊断。"""
     p = Path(root) / rel_path
-    if p.suffix.lower() == ".py":
+    suf = p.suffix.lower()
+    if suf == ".py":
         return diagnose_python(root, rel_path)
+    if suf in (".ts", ".tsx") and config.TS_DIAG:
+        return diagnose_ts(root, rel_path)
     return ""
+
+
+def diagnose_ts(root, rel_path: str, limit: int = 6) -> str:
+    """JS/TS 静态诊断（TS_DIAG=1 时）：跑 tsc --noEmit，只回灌与本次编辑文件
+    相关的错误行。
+
+    与 Python 的 ast 毫秒级不同，tsc 冷启动秒级、且需要 tsconfig.json + 可解析的
+    tsc/npx——因此默认关，且任何失败/超时静默跳过（诊断永远只是增强）。"""
+    try:
+        root = Path(root)
+        if not (root / "tsconfig.json").exists():
+            return ""
+        has_tsc = shutil.which("tsc") is not None
+        has_npx = shutil.which("npx") is not None
+        if not (has_tsc or has_npx):
+            return ""
+        # 固定命令、无用户输入，shell=True 仅用于 Windows 上解析 tsc.cmd/npx.cmd
+        cmd = ("tsc --noEmit --pretty false" if has_tsc
+               else "npx --no-install tsc --noEmit --pretty false")
+        kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
+                  "errors": "replace", "timeout": 30, "cwd": str(root), "shell": True}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        r = subprocess.run(cmd, **kwargs)
+        out = (r.stdout or "").strip()
+        if not out:
+            return ""
+        rel_norm = rel_path.replace("\\", "/")
+        lines = [ln.strip() for ln in out.splitlines() if rel_norm in ln]
+        if not lines:
+            return ""
+        return "tsc: " + "；".join(lines[:limit])
+    except Exception:
+        return ""

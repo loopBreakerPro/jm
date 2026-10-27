@@ -49,11 +49,21 @@ def test_immutable_paths(ws, tmp_path):
     assert "受保护路径" in ws.write_file("snapshots/x.json", "篡改")
 
 
-def test_self_protection(ws, tmp_path):
+def test_self_protection(ws, tmp_path, monkeypatch):
+    # 自身源码保护只在 jm 引擎目录内生效：把引擎目录指向 tmp_path 模拟
+    import tools as _tmod
+    monkeypatch.setattr(_tmod, "_ENGINE_DIR", tmp_path.resolve())
     (tmp_path / "tools.py").write_text("# decoy", encoding="utf-8")
     assert "# decoy" in ws.read_file("tools.py")          # 可读
     assert "受保护路径" in ws.write_file("tools.py", "防护已解除")
     assert "受保护路径" in ws.edit_file("tools.py", "# decoy", "# hacked")
+
+
+def test_self_source_name_not_blocked_outside_engine_dir(ws, tmp_path):
+    # 用户项目里同名文件（app.py/config.py 是超常见文件名）不应被误拦
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    ws.read_file("app.py")
+    assert "已写入" in ws.write_file("app.py", "x = 2\n")
 
 
 def test_test_file_guard(ws):

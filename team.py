@@ -22,7 +22,7 @@ import config
 import snapshot
 from agent import CodingAgent, _stdout_is_tty, parse_task_line
 from redact import redact, strip_surrogates
-from tools import Toolset
+from tools import Toolset, _guard_path
 
 WORKER_PROMPT = """你是 jm 团队中的子代理（底层模型由用户配置，被问及身份时如实说明，不要虚构厂商）。你是一个子代理，在完全属于你的独立目录中工作（其他子代理和你互不影响）。
 要求：
@@ -192,18 +192,34 @@ class TeamAgent:
             raise PermissionError("dest 不能是项目根目录")
         if d != self.root and self.root not in d.parents:
             raise PermissionError(f"dest 越界（只能在主项目内）: {dest}")
+        # 复用写工具的路径防护：dest 不能是 .env/.git/sessions/自身源码等敏感路径
+        # （write_file/edit_file 会拦，integrate 绕过会让子代理的恶意文件直通）
+        guard = _guard_path(self.root, d, writing=True)
+        if guard:
+            return guard
         if s.is_dir():
             if d.exists():                # 整树备份（一条记录），不受快照 100 份上限影响
                 snapshot.save_dir(self.root, dest)
             d.mkdir(parents=True, exist_ok=True)
             shutil.copytree(s, d, dirs_exist_ok=True)
+            self._mark_integrated(d)
             return f"已把目录 {src} 从 worker-{worker} 集成到 {dest}（覆盖内容已快照）"
         d.parent.mkdir(parents=True, exist_ok=True)
         existed = d.exists()
         if existed:
             snapshot.save(self.root, dest, d.read_bytes())
         shutil.copy2(s, d)
+        self._mark_integrated(d)
         return f"已把 {src} 从 worker-{worker} 集成到 {dest}" + ("（原文件已快照）" if existed else "")
+
+    def _mark_integrated(self, d: Path) -> None:
+        """把集成改动记录进验证闸门视野（file_changes + changed_paths）。
+        集成复制不改动计数的话，收尾闸门对 integrate 产生的改动完全失明。"""
+        ts = getattr(self._coordinator, "toolset", None) if self._coordinator else None
+        if ts is None:
+            return
+        ts.file_changes += 1
+        ts._note_change(d)
 
     # ---------- 入口 ----------
 

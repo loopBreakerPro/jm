@@ -46,6 +46,16 @@ DIAG_NUDGES = int(os.environ.get("DIAG_NUDGES", "1"))
 # 能力，避免误伤「模型正要修」的过程；设 1 开启。
 AUTO_ROLLBACK = os.environ.get("AUTO_ROLLBACK", "0") != "0"
 
+# 编辑后自动校验：源码（非测试）编辑落盘后立刻跑受影响的测试，把结果附到
+# 工具返回，让错误反馈不滞后一整轮。默认关——每编辑一次跑测试太慢，属显式
+# opt-in；设 1 开启。
+VERIFY_ON_EDIT = os.environ.get("VERIFY_ON_EDIT", "0") != "0"
+
+# JS/TS 静态诊断：.ts/.tsx 编辑后跑 tsc --noEmit（仅当项目有 tsconfig.json 且
+# 本机可解析到 tsc；限时、失败静默）。默认关——tsc 冷启动秒级，与 Python 的
+# ast 毫秒级不同，只在有 TS 工程时显式开启。
+TS_DIAG = os.environ.get("TS_DIAG", "0") != "0"
+
 # 自动检查点：main 角色每次成功写/改文件后把该文件单独 git commit（默认关）。
 # 只提交被改的那个文件（git commit -- <path>），不碰暂存区其他内容；
 # 非 git 仓库/未配 git 身份/内容无变化时静默跳过（snapshots 仍然兜底）
@@ -112,13 +122,40 @@ MODEL = os.environ.get("MODEL", "glm-4.6")
 
 
 def reload() -> None:
-    """重读凭据/模型配置。-C 切换项目目录后 _load_dotenv 只写 os.environ，
-    import 时已绑定的模块常量不会自己变——目标项目 .env 的密钥/模型会被静默忽略。"""
-    global API_KEY, BASE_URL, MODEL, PLANNER_MODEL
+    """重读凭据/模型/常用调优配置。-C 切换项目目录后 _load_dotenv 只写 os.environ，
+    import 时已绑定的模块常量不会自己变——目标项目 .env 的密钥/模型/上下文窗口等
+    会被静默忽略。这里重绑所有会随项目 .env 变化的常量（默认值须与上方模块级
+    定义保持一致）。"""
+    global API_KEY, BASE_URL, MODEL, PLANNER_MODEL, REASONING_EFFORT, \
+        CONTEXT_TOKENS, MAX_TURNS, NUM_WORKERS, SPIN_LIMIT, OUTPUT_LIMIT, \
+        PROTECT_SELF, ALLOW_NETWORK, NET_ALLOW, WEB_ALLOW, ENV_ALLOW, \
+        COMPACT_AT, COMPACT_TARGET_RATIO, RECENT_TURNS, VERIFY_NUDGES, \
+        DIAG_NUDGES, AUTO_ROLLBACK, AUTO_COMMIT, VERIFY_ON_EDIT, TS_DIAG
     API_KEY = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")
     BASE_URL = os.environ.get("BASE_URL", "https://open.bigmodel.cn/api/paas/v4/")
     MODEL = os.environ.get("MODEL", "glm-4.6")
     PLANNER_MODEL = os.environ.get("PLANNER_MODEL") or MODEL
+    REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "")
+    CONTEXT_TOKENS = int(os.environ.get("CONTEXT_TOKENS", "200000"))
+    MAX_TURNS = int(os.environ.get("MAX_TURNS", "40"))
+    NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "6"))
+    SPIN_LIMIT = int(os.environ.get("SPIN_LIMIT", "6"))
+    OUTPUT_LIMIT = int(os.environ.get("OUTPUT_LIMIT", "8000"))
+    PROTECT_SELF = os.environ.get("PROTECT_SELF", "1") != "0"
+    ALLOW_NETWORK = os.environ.get("ALLOW_NETWORK", "0") != "0"
+    NET_ALLOW = [s.strip() for s in os.environ.get("NET_ALLOW", "").split(",") if s.strip()]
+    WEB_ALLOW = [s.strip() for s in os.environ.get("WEB_ALLOW", "").split(",") if s.strip()]
+    ENV_ALLOW = [s.strip() for s in os.environ.get("ENV_ALLOW", "").split(",") if s.strip()]
+    COMPACT_AT = float(os.environ.get("COMPACT_AT", "0.6"))
+    COMPACT_TARGET_RATIO = min(0.8, max(0.1, float(
+        os.environ.get("COMPACT_TARGET_RATIO", "0.45"))))
+    RECENT_TURNS = int(os.environ.get("RECENT_TURNS", "8"))
+    VERIFY_NUDGES = int(os.environ.get("VERIFY_NUDGES", "2"))
+    DIAG_NUDGES = int(os.environ.get("DIAG_NUDGES", "1"))
+    AUTO_ROLLBACK = os.environ.get("AUTO_ROLLBACK", "0") != "0"
+    AUTO_COMMIT = os.environ.get("AUTO_COMMIT", "0") != "0"
+    VERIFY_ON_EDIT = os.environ.get("VERIFY_ON_EDIT", "0") != "0"
+    TS_DIAG = os.environ.get("TS_DIAG", "0") != "0"
 
 # 单次任务最多允许的模型往返轮数（每轮可含多个工具调用）
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "40"))

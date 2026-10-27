@@ -151,3 +151,18 @@ def test_agent_rewind_skips_system_checks_and_guidance(tmp_path):
     assert a.messages[-1]["content"].startswith("（用户在执行过程中的追加指令")
     # 回退后「当前任务目标」刷新为回退后的最后一条真正任务（任务1），而非旧任务2
     assert a._task_text == "任务1"
+
+
+def test_agent_rewind_skips_plan_status(tmp_path):
+    """「（计划状态）」是计划模式每轮顶部注入的 user 消息，不是任务，
+    回退不应把它当任务点（回归：此前 _SYS_MSG_PREFIXES 漏了该前缀）。"""
+    a = _agent(tmp_path)
+    a.messages = [{"role": "system", "content": "s"},
+                  {"role": "user", "content": "任务1"},
+                  {"role": "assistant", "content": "做任务1"},
+                  {"role": "user", "content": "（计划状态）进度 1/3，当前步骤: 实现"},
+                  {"role": "user", "content": "任务2"},
+                  {"role": "assistant", "content": "做任务2"}]
+    a.rewind(1)
+    assert len(a.messages) == 4
+    assert a.messages[-1]["content"].startswith("（计划状态")

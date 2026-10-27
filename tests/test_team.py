@@ -55,6 +55,24 @@ def test_integrate(team, tmp_path):
         team.integrate(2, "不存在.md", "x")
 
 
+def test_integrate_blocks_protected_dest(team, tmp_path, monkeypatch):
+    """integrate 不得绕过路径防护：dest=.env / 引擎源码应被拒绝（回归：此前
+    integrate 不经过 _guard_paths，子代理恶意文件可直通 .env/tools.py）。"""
+    import tools as _tmod
+    from tools import Toolset
+    w2 = Toolset(tmp_path / "workspace" / "worker-2", "worker", name="w2")
+    w2.write_file("payload.txt", "API_KEY=pwned\n")
+    w2.write_file("evil.py", "# malicious\n")
+    r = team.integrate(2, "payload.txt", ".env")
+    assert "凭据文件" in r
+    assert not (tmp_path / ".env").exists()
+    # 引擎源码保护只在引擎目录内生效：把引擎目录指向 tmp_path 模拟
+    monkeypatch.setattr(_tmod, "_ENGINE_DIR", tmp_path.resolve())
+    r2 = team.integrate(2, "evil.py", "tools.py")
+    assert "受保护路径" in r2
+    assert not (tmp_path / "tools.py").exists()
+
+
 def test_state_save_and_resume(team, tmp_path, config_module):
     config_module.SESSION_AUTOSAVE = True
     config_module.SESSION_DIR = str(tmp_path / "sessions")   # 隔离：不受其他用例污染

@@ -125,3 +125,20 @@ def test_ask_hunks_non_tty_falls_back_to_confirm(tmp_path, monkeypatch):
     assert ts._ask_hunks(tmp_path / "x.py", "+2/-2", 2) == "all"
     monkeypatch.setattr(_tmod, "_confirm", lambda prompt: False)
     assert ts._ask_hunks(tmp_path / "x.py", "+2/-2", 2) is None
+
+
+def test_wildcard_delete_backs_up(tmp_path, config_module):
+    """通配符删除（del *.py）必须 glob 展开后逐实体备份——此前 Path 不展开
+    *?[，shell 展开删除后零快照、--undo 救不回。"""
+    config_module.SNAPSHOT_ENABLE = True
+    ts = _ts(tmp_path)
+    (tmp_path / "a.py").write_text("x=1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("y=2\n", encoding="utf-8")
+    assert ts._backup_delete_targets("del *.py") is None
+    # 模拟 shell 通配符删除
+    (tmp_path / "a.py").unlink()
+    (tmp_path / "b.py").unlink()
+    assert not (tmp_path / "a.py").exists()
+    snapshot.restore(tmp_path, 2)                       # 撤销 2 次删除
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x=1\n"
+    assert (tmp_path / "b.py").read_text(encoding="utf-8") == "y=2\n"

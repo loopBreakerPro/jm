@@ -34,15 +34,20 @@ import mcp
 import session
 import snapshot
 import subprocess
+import threading
 import trust as project_trust
 from compact import estimate_size, estimate_tokens, maybe_compact
 from redact import redact, strip_surrogates
-from tools import Toolset, _confirm
+from tools import Toolset, _confirm, READONLY_TOOLS
 
 TASK_SENTINEL = config.TASK_SENTINEL
 
+# 只读工具并发时，多线程 print 会交错成坏行；工具调用事件/状态行共用这把锁
+_PRINT_LOCK = threading.Lock()
+
 # 系统注入的 user 消息前缀：这些不是「任务」，回退（rewind）与任务计数时都要排除
-_SYS_MSG_PREFIXES = ("（系统提醒", "（系统检查", "（用户在执行过程中的追加指令")
+_SYS_MSG_PREFIXES = ("（系统提醒", "（系统检查", "（用户在执行过程中的追加指令",
+                     "（计划状态")
 
 
 def _stdout_is_tty() -> bool:
@@ -886,8 +891,8 @@ class CodingAgent:
                 else:
                     print()                 # 流式已实时显示，换行收尾即可
                 return msg.content
-            for call in msg.tool_calls:
-                output = self._execute(call)
+            outputs = self._execute_calls(msg.tool_calls)
+            for call, output in zip(msg.tool_calls, outputs):
                 self.messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": output})
                 self._persist(self.messages[-1])
@@ -1128,15 +1133,17 @@ class CodingAgent:
 
     def _print_tool_call(self, name: str, args) -> None:
         """输出工具调用。终端：紧凑单行（长参数截断）；GUI 管道：结构化事件行，
-        由界面渲染成可折叠面板——长 content/old_string 不再被硬截断丢失。"""
+        由界面渲染成可折叠面板——长 content/old_string 不再被硬截断丢失。
+        加锁：只读工具并发时，多线程 print 会交错成坏行。"""
         full = redact(json.dumps(args, ensure_ascii=False))
         preview = full if len(full) <= 120 else full[:117] + "..."
-        if self._stdout_is_tty():
-            print(f"  [{self.name}] {name}({preview})")
-            return
-        payload = {"agent": self.name, "tool": name, "preview": preview,
-                   "chars": len(full), "full": full[:6000]}
-        print(config.TOOL_SENTINEL + json.dumps(payload, ensure_ascii=False), flush=True)
+        with _PRINT_LOCK:
+            if self._stdout_is_tty():
+                print(f"  [{self.name}] {name}({preview})")
+                return
+            payload = {"agent": self.name, "tool": name, "preview": preview,
+                       "chars": len(full), "full": full[:6000]}
+            print(config.TOOL_SENTINEL + json.dumps(payload, ensure_ascii=False), flush=True)
 
     def _execute(self, call) -> str:
         name = call.function.name
@@ -1192,6 +1199,29 @@ class CodingAgent:
                               ok=False, error=str(e)[:200],
                               ms=int((time.monotonic() - t0) * 1000))
             return error
+
+    def _execute_calls(self, calls) -> list:
+        """执行本轮全部工具调用。只读工具（READONLY_TOOLS）用线程池并发——
+        模型一轮常发 3-5 个 read_file/grep/glob，互不依赖且是大仓库的耗时大头；
+        写工具严格串行（_file_lock 已保证同文件写入排队）。结果严格按 calls 顺序
+        返回（API 要求 tool_call_id 与 tool 结果一一对应）。"""
+        n = len(calls)
+        if n <= 1 or not any(c.function.name in READONLY_TOOLS for c in calls):
+            return [self._execute(c) for c in calls]
+        from concurrent.futures import ThreadPoolExecutor
+        results = [None] * n
+        futs = {}
+        with ThreadPoolExecutor(max_workers=min(n, 4)) as ex:
+            for i, call in enumerate(calls):
+                if call.function.name in READONLY_TOOLS:
+                    futs[i] = ex.submit(self._execute, call)
+            # 写工具在池外串行执行（只读并发不阻塞；写与读无共享写依赖，同文件由锁串行）
+            for i, call in enumerate(calls):
+                if i not in futs:
+                    results[i] = self._execute(call)
+            for i, fut in futs.items():
+                results[i] = fut.result()
+        return results
 
     @staticmethod
     def _assistant_to_dict(msg) -> dict:

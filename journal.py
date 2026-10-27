@@ -6,11 +6,16 @@
 """
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
 import config
 from redact import redact, strip_surrogates
+
+# 全局写锁：只读工具并行执行后，多个线程会同时 log_event；JSONL 追加与
+# 轮转（os.replace）必须串行，否则单行交错、轮转丢日志。
+_write_lock = threading.Lock()
 
 
 def cleanup_old_files(root, days: int = None):
@@ -43,16 +48,17 @@ def log_event(agent: str, kind: str, root=None, **fields) -> None:
     log_dir = (Path(root) / config.LOG_DIR) if root else Path(config.LOG_DIR)
     log_dir.mkdir(parents=True, exist_ok=True)
     fp = log_dir / "steps.jsonl"
-    try:
-        if fp.exists() and fp.stat().st_size > config.LOG_ROTATE_MB * 1024 * 1024:
-            rotated = log_dir / "steps.jsonl.1"
-            if rotated.exists():
-                rotated.unlink()
-            os.replace(fp, rotated)
-    except OSError:
-        pass
     rec = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "agent": agent, "kind": kind}
     for k, v in fields.items():
         rec[k] = strip_surrogates(redact(v)) if isinstance(v, str) else v
-    with open(fp, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with _write_lock:
+        try:
+            if fp.exists() and fp.stat().st_size > config.LOG_ROTATE_MB * 1024 * 1024:
+                rotated = log_dir / "steps.jsonl.1"
+                if rotated.exists():
+                    rotated.unlink()
+                os.replace(fp, rotated)
+        except OSError:
+            pass
+        with open(fp, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
