@@ -793,22 +793,25 @@ class Api:
         return out
 
     def load_session(self, file):
-        """把历史会话载入为一个**新的共存会话**：--resume 分叉，原文件与
-        其他活动会话都不受影响。"""
+        """载入历史会话：显示转写内容，不立即启动引擎（用户发第一条消息时才惰性启动）。
+        不再调用 create_session——点十次历史会话不会产出十个后台进程。"""
         if not Path(file).exists():
             return {"ok": False, "msg": "会话文件不存在"}
-        key = self.create_session("agent", "ask")
+        with self._slock:
+            self._ctr += 1
+            key = f"s{self._ctr}-{int(time.time()) % 100000}"
+            self.meta[key] = {"mode": "agent", "approval": "ask",
+                              "readonly": False, "plan_phase": "",
+                              "resume_file": None}
+        self.active = key
         ap = AgentProcess("agent", self.workdir, env_extra=self._active_env(),
                           sandbox=self.get_sandbox())
         ap._resume_file = file
         ap.title = "（载入）" + Path(file).stem[-14:]
-        ap.backlog = self._transcript_from_file(file)   # 切换/打开即可见历史
+        ap.backlog = self._transcript_from_file(file)
         self.sessions[key] = ap
-        try:
-            ap.start()
-        except Exception as e:
-            self.close_session(key)
-            return {"ok": False, "msg": f"引擎启动失败: {type(e).__name__}: {e}"}
+        # 不调用 ap.start()——用户发第一条消息时 ensure() 才会惰性启动。
+        # 这样点历史会话只看到转写，不会产生后台进程
         return {"ok": True, "key": key, "lines": list(ap.backlog)}
 
     def delete_session(self, file):
