@@ -165,6 +165,7 @@ class AgentProcess:
             except (ValueError, IndexError):
                 self._container = None
             self._push("[沙箱] 引擎运行在 Docker 容器内（仅挂载当前项目目录）")
+            self.busy = True
         else:
             argv, run_cwd = self._argv(), self.cwd
         if auto:
@@ -205,33 +206,37 @@ class AgentProcess:
         r"|\[恢复\] 引擎重启)")
 
     def _pump(self):
-        try:
-            for line in self.proc.stdout:
-                s = line.rstrip("\n")
-                self._note_line(s)          # 会话文件路径要在显示过滤前捕获
-                if not s.strip() or self._HOUSEKEEPING.match(s):
-                    continue                # 空行与家务行：不进聊天流（GUI 渲染空 div 无意义）
+            try:
+                first_line = True
+                for line in self.proc.stdout:
+                    s = line.rstrip("\n")
+                    self._note_line(s)
+                    if first_line:
+                        self.busy = True            # 引擎开始输出 → 工作中
+                        first_line = False
+                    if not s.strip() or self._HOUSEKEEPING.match(s):
+                        continue
+                    with self.lock:
+                        self.lines.append(s)
+                        self.total += 1
+                        if _APPROVAL_MARK in line:
+                            self.awaiting = True
+                        if s.startswith(config.STATUS_SENTINEL):
+                            try:
+                                st = json.loads(s[len(config.STATUS_SENTINEL):])
+                                self.busy = (st.get("state") == "thinking")
+                            except ValueError:
+                                pass
+            except Exception:
+                pass
+            finally:
                 with self.lock:
-                    self.lines.append(s)
-                    self.total += 1
-                    if _APPROVAL_MARK in line:
-                        self.awaiting = True
-                    if s.startswith(config.STATUS_SENTINEL):
-                        try:                # thinking/idle 事件 → 驱动发送/停止按钮
-                            st = json.loads(s[len(config.STATUS_SENTINEL):])
-                            self.busy = (st.get("state") == "thinking")
-                        except ValueError:
-                            pass
-        except Exception:
-            pass
-        finally:
-            with self.lock:
-                if self.lines and self.lines[-1] != "(引擎已退出)":
-                    self.lines.append("(引擎已退出)")
-                    self.total += 1
-                self.awaiting = False
-                self.busy = False
-            self._docker_rm()          # CLI 被外部杀死时容器可能还在跑
+                    if self.lines and self.lines[-1] != "(引擎已退出)":
+                        self.lines.append("(引擎已退出)")
+                        self.total += 1
+                    self.awaiting = False
+                    self.busy = False
+                self._docker_rm()          # CLI 被外部杀死时容器可能还在跑
 
     def _docker_rm(self):
         """强制删除本会话的沙箱容器（--rm 只在容器自然退出时生效）。"""
@@ -1246,7 +1251,8 @@ HTML = """<!DOCTYPE html>
   #amode { background:transparent; border:none; color:var(--acc); font-weight:600;
            font-size:12.5px; padding:4px 2px; cursor:pointer; max-width:150px; }
   #status { font-size:12px; color:var(--dim); }
-  #status.run { color:var(--ok); }
+  #status.run { color:var(--ok); animation: pulse-dot 1.2s ease-in-out infinite; }
+  @keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:0.25} }
   #modelTag { color:var(--dim); font-size:12.5px; cursor:pointer; user-select:none;
               max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #modelTag b { color:var(--fg); font-weight:600; }
@@ -1774,7 +1780,7 @@ function setStatus(r){
   const s = document.getElementById('status');
   const busy = !!r.busy;                        // 引擎在执行（≠ 进程存活：空闲等待时也能发）
   if(awaiting) s.textContent = '待审批';
-  else if(busy) s.textContent = '运行中';
+  else if(busy) s.textContent = '● 工作中';
   else if(doneAt && Date.now() - doneAt < 60000) s.textContent = '空闲 · 本轮完成';
   else s.textContent = r.running ? '待输入' : '空闲';
   s.className = busy ? 'run' : '';
