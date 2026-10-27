@@ -168,7 +168,7 @@ class AgentProcess:
         else:
             argv, run_cwd = self._argv(), self.cwd
         if auto:
-            self._push("[恢复] 引擎重启，已自动沿用上次会话上下文（分叉）")
+            pass   # 自动恢复是纯机制，不刷聊天流——用户在下一条消息里就能看到上下文还在
         kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
                   "stderr": subprocess.STDOUT, "text": True, "encoding": "utf-8",
                   "errors": "replace", "cwd": run_cwd, "env": env}
@@ -201,7 +201,8 @@ class AgentProcess:
     # 不显示（_note_line 仍会解析会话路径，自动续跑不受影响）
     _HOUSEKEEPING = re.compile(
         r"^(?:已恢复会话（fork 自 |已恢复团队状态（|本会话记录[:：]|"
-        r"编程智能体已启动|多智能体团队已启动)")
+        r"编程智能体已启动|多智能体团队已启动"
+        r"|\[恢复\] 引擎重启)")
 
     def _pump(self):
         try:
