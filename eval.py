@@ -1,5 +1,3 @@
-import os
-os.environ.setdefault("TRUST_ENABLE", "0")   # 评测工作区是合成的，跳过信任门
 """评测运行器：任务定义在 evals/tasks/<id>/task.json，独立工作区运行，检查脚本判定。
 
 task.json 字段：
@@ -10,6 +8,10 @@ task.json 字段：
 用法: python eval.py [task_id ...]    # 不带参数跑全部
 结果追加到 evals/results.jsonl（pass/fail、耗时、检查输出摘要）。
 """
+import os
+
+os.environ.setdefault("TRUST_ENABLE", "0")   # 评测工作区是合成的，跳过信任门
+
 import json
 import shutil
 import subprocess

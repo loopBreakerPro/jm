@@ -66,3 +66,17 @@ def test_snapshot_preserves_bytes(tmp_path, monkeypatch):
     ws.edit_file("s.txt", "x=1", "x=2")
     snapshot.restore(tmp_path, 1)
     assert (tmp_path / "s.txt").read_bytes() == raw
+
+
+def test_restore_names_reverse_order_multi_edit(tmp_path):
+    """同一文件连续多次编辑，restore_names 必须倒序恢复才能回到最早基线：
+    每个快照存的是「该次编辑之前」的内容，正序恢复会被后续快照覆盖、停在
+    最后一次编辑前（回归：v0→v1→v2 回滚应回到 v0，而非 v1）。"""
+    f = tmp_path / "a.py"
+    f.write_text("v0", encoding="utf-8")
+    s1 = snapshot.save(tmp_path, "a.py", b"v0")     # 记录 v0（edit1 前）
+    f.write_text("v1", encoding="utf-8")
+    s2 = snapshot.save(tmp_path, "a.py", b"v1")     # 记录 v1（edit2 前）
+    f.write_text("v2", encoding="utf-8")
+    snapshot.restore_names(tmp_path, [s1, s2])      # 正序传入，内部应倒序
+    assert f.read_text(encoding="utf-8") == "v0"    # 回到最早基线，而非 v1

@@ -30,6 +30,9 @@ from tools import REFUSAL_MARKERS as _PROTECTED_MARKERS
 COMPACT_MARK = "[已压缩]"
 
 _exit_re = re.compile(r"exit_code=(-?\d+)")
+# 失败关键行特征：pytest 的 FAILED/ERROR、unittest 的 FAIL:/ERROR:、npm 的 failing、
+# 以及 Traceback/AssertionError——压缩失败命令时据此从输出尾部找回"具体失败点"
+_fail_re = re.compile(r"FAILED|FAIL:|FAILURES|ERROR:|AssertionError|\bfailed\b|\bfailing\b|Traceback")
 
 
 def estimate_size(messages) -> int:
@@ -128,11 +131,18 @@ def _summarize(call: dict, content: str) -> str:
     exit_code = m.group(1) if m else None
     if exit_code is not None:
         bits.append(f"exit_code={exit_code}")
-    if name in ("write_file", "edit_file") and isinstance(args.get("path"), str):
+    if name == "write_file" and isinstance(args.get("path"), str):
         # path 截断：超长 path 会让占位符本身巨大，且已带 COMPACT_MARK 被幂等跳过、
         # 永不再折，压缩失效
-        bits.append(f"effect={'wrote' if name == 'write_file' else 'edited'}:"
-                    f"{redact(args['path'][:200])}")
+        bits.append(f"effect=wrote:{redact(args['path'][:200])}")
+        mm = re.search(r"（(\d+) 字符）", content)
+        if mm:
+            bits.append(f"chars={mm.group(1)}")
+    elif name == "edit_file" and isinstance(args.get("path"), str):
+        bits.append(f"effect=edited:{redact(args['path'][:200])}")
+        mm = re.search(r"替换 (\d+) 处", content)
+        if mm:
+            bits.append(f"edits={mm.group(1)}")
     else:
         for key in ("path", "src", "dest", "pattern", "cmd"):
             v = args.get(key)
@@ -145,6 +155,17 @@ def _summarize(call: dict, content: str) -> str:
                       if l.strip() and not _exit_re.search(l)), "")
         if first:
             bits.append(f"首行: {redact(first)[:120]}")
+        # 失败关键行通常在输出末尾（pytest 的 FAILED tests/...、unittest 的 FAIL:、
+        # npm 的 failing）——只留"首行"会丢掉"哪个测试挂了"，压缩后模型无从修复。
+        # 最多补 3 条，防止摘要本身膨胀。
+        n_fail = 0
+        for l in content.splitlines():
+            s = l.strip()
+            if s and s != first and not _exit_re.search(s) and _fail_re.search(s):
+                bits.append(f"失败: {redact(s)[:120]}")
+                n_fail += 1
+                if n_fail >= 3:
+                    break
     return " ".join(bits)
 
 

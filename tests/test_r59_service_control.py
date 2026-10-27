@@ -1,18 +1,16 @@
-"""R59：借鉴 Codex 的三项实现。
+"""R59：借鉴 Codex 的两项实现。
 
   ① 命令 stdin 与引擎任务协议隔离（Codex: StdioPolicy::RedirectForShellTool 用 null）；
-  ② Linux PR_SET_PDEATHSIG：父进程被强杀时子进程收到 SIGTERM；
-  ③ 显式保留后台服务（对齐 Codex preserve_descendants）：keep 后 jm 退出不再杀，
-     必须人工停止；默认仍全部清理。
+  ② Linux PR_SET_PDEATHSIG：父进程被强杀时子进程收到 SIGTERM。
+
+  （③ 显式保留后台服务已在 93461f0 移除，相关测试随 tools.manage_services 一并清理。）
 """
-import json
 import os
 import subprocess
 import sys
 import time
 
 import pytest
-import config
 import tools
 from tools import Toolset
 
@@ -38,25 +36,6 @@ def _kill(pid):
             os.kill(pid, 9)
         except OSError:
             pass
-
-
-@pytest.fixture
-def svc_script(tmp_path):
-    (tmp_path / "svc.py").write_text(
-        "import os, sys, time\n"
-        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
-        "time.sleep(120)\n", encoding="utf-8")
-    return tmp_path
-
-
-def _start(ts, tag):
-    ts.run_command(f"start /b python svc.py {tag}.pid", timeout=10)
-    f = ts.root / f"{tag}.pid"
-    for _ in range(50):
-        if f.exists() and f.read_text().strip():
-            break
-        time.sleep(0.1)
-    return int(f.read_text())
 
 
 # ---------- ① stdin 隔离 ----------
@@ -116,131 +95,3 @@ def test_pdeathsig_kills_child_when_engine_dies(tmp_path):
     finally:
         if _alive(child):
             _kill(child)
-
-
-# ---------- ③ 显式保留后台服务 ----------
-
-@pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
-@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
-def test_keep_survives_engine_close(svc_script, monkeypatch, config_module):
-    config_module.CMD_MEM_LIMIT_MB = 1024
-    ts = Toolset(svc_script, "main", name="t")
-    pid = None
-    try:
-        pid = _start(ts, "a")
-        monkeypatch.setattr(tools, "_confirm", lambda prompt: True)
-        assert "已保留" in ts.manage_services("keep")
-        ts.close_services()                 # 模拟 jm 退出
-        time.sleep(0.8)
-        assert _alive(pid), "keep 之后 jm 退出不该杀掉服务"
-        reg = json.loads((svc_script / ".jm" / "services.json")
-                         .read_text(encoding="utf-8"))
-        assert reg["engine_pid"] == 0
-        assert reg["services"][0]["kept"] is True
-    finally:
-        if pid and _alive(pid):
-            _kill(pid)
-        ts.close_services()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
-@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
-def test_keep_requires_confirmation(svc_script, monkeypatch, config_module):
-    config_module.CMD_MEM_LIMIT_MB = 1024
-    ts = Toolset(svc_script, "main", name="t")
-    pid = None
-    try:
-        pid = _start(ts, "a")
-        monkeypatch.setattr(tools, "_confirm", lambda prompt: False)
-        assert "拒绝" in ts.manage_services("keep")
-        ts.close_services()
-        time.sleep(0.6)
-        assert not _alive(pid)              # 未保留 → 照常清理
-        pid = None
-    finally:
-        if pid and _alive(pid):
-            _kill(pid)
-        ts.close_services()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
-@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
-def test_worker_cannot_keep_services(svc_script, config_module):
-    config_module.CMD_MEM_LIMIT_MB = 1024
-    ts = Toolset(svc_script, "worker", name="w")
-    pid = None
-    try:
-        pid = _start(ts, "a")
-        assert "无权保留" in ts.manage_services("keep")
-    finally:
-        ts.close_services()
-        if pid and _alive(pid):
-            _kill(pid)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
-@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
-def test_manage_services_list_and_stop(svc_script, config_module):
-    config_module.CMD_MEM_LIMIT_MB = 1024
-    ts = Toolset(svc_script, "main", name="t")
-    pid = None
-    try:
-        pid = _start(ts, "a")
-        listing = ts.manage_services("list")
-        assert "svc1" in listing and "由引擎管理" in listing
-        assert "已停止" in ts.manage_services("stop")
-        time.sleep(0.6)
-        assert not _alive(pid)
-        pid = None
-        assert not (svc_script / ".jm" / "services.json").exists()
-    finally:
-        if pid and _alive(pid):
-            _kill(pid)
-        ts.close_services()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
-@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
-def test_stop_after_keep_still_works(svc_script, monkeypatch, config_module):
-    config_module.CMD_MEM_LIMIT_MB = 1024
-    ts = Toolset(svc_script, "main", name="t")
-    pid = None
-    try:
-        pid = _start(ts, "a")
-        monkeypatch.setattr(tools, "_confirm", lambda prompt: True)
-        ts.manage_services("keep")
-        assert _alive(pid)
-        assert "已停止" in ts.manage_services("stop")   # 会话内仍可终止已保留服务
-        time.sleep(0.6)
-        assert not _alive(pid)
-        pid = None
-    finally:
-        if pid and _alive(pid):
-            _kill(pid)
-        ts.close_services()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Job Object 仅 Windows")
-@pytest.mark.skip(reason=("后台服务管理功能在 93461f0 被移除（tools.manage_services 仅存 stub）；恢复实现后删除此标记"))
-def test_keep_marked_in_registry_and_ui(svc_script, monkeypatch, config_module):
-    import app as A
-    config_module.CMD_MEM_LIMIT_MB = 1024
-    ts = Toolset(svc_script, "main", name="t")
-    pid = None
-    try:
-        pid = _start(ts, "a")
-        monkeypatch.setattr(tools, "_confirm", lambda prompt: True)
-        ts.manage_services("keep")
-        api = A.Api()
-        api.workdir = svc_script
-        r = api.list_services()
-        assert r["services"][0]["kept"] is True
-        assert "已保留" in A.HTML
-    finally:
-        ts.close_services()
-        if pid and _alive(pid):
-            _kill(pid)
-        try:
-            (svc_script / ".jm" / "services.json").unlink()
-        except OSError:
-            pass

@@ -62,6 +62,15 @@ class Broker:
                 return False
             self._guidance.put(line)              # 不是答案 → 留作追加指令
 
+    def ask_free(self, prompt: str) -> str:
+        """自由文本审批（逐块接受/拒绝用）：读一行，返回原始文本（不含换行）。
+        EOF 返回 None；空行返回 ""（调用方按默认处理）。"""
+        print(prompt, end="", flush=True)
+        line = self._get()
+        if line is None:
+            return None
+        return line.strip()
+
     def drain_guidance(self):
         """取出任务运行期间用户追加的指令（非审批答案）。"""
         out = []

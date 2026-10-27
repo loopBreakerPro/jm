@@ -82,8 +82,15 @@ class McpClient:
     # ---------- JSON-RPC 2.0 基础 ----------
 
     def _send(self, obj):
-        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
+        # 服务器在握手后崩溃、stdin 已关闭时 write 会抛 BrokenPipeError/ValueError，
+        # 统一转成 ConnectionError，让 _request/_notify 的调用方（load_servers、
+        # 工具执行层）按「连接已断」处理，而不是让裸异常冒泡。
+        try:
+            self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError) as e:
+            raise ConnectionError(
+                f"MCP 服务器 {self.name} 连接已断开（进程可能已退出）") from e
 
     def _read(self, deadline):
         remaining = deadline - time.monotonic()
@@ -165,9 +172,20 @@ def load_servers():
         return []
     clients = []
     for name, sc in servers.items():
+        client = None
         try:
-            clients.append(McpClient(name, sc["command"]))
-            print(f"  [mcp] 已连接 {name}（{len(clients[-1].list_tools())} 个工具）")
+            client = McpClient(name, sc["command"])
+            n = len(client.list_tools())
+            clients.append(client)          # 完全初始化成功才入列
+            print(f"  [mcp] 已连接 {name}（{n} 个工具）")
         except Exception as e:
+            # list_tools 失败时 client 已创建（子进程已启动）却未入列：必须回收，
+            # 否则半初始化客户端留在列表里 + 进程泄漏（旧实现 append 在前，失败后
+            # 既没移除也没 close）
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             print(f"  [mcp] 服务器 {name} 连接失败，已跳过: {e}")
     return clients

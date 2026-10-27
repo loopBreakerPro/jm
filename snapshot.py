@@ -95,39 +95,65 @@ def count(root) -> int:
     return len(list(d.glob("*.json")))
 
 
+def _restore_one(root, f: Path, out: list) -> None:
+    """恢复单个快照文件（按 rec 内容还原或删除），并把该快照记录删除。
+    损坏/缺失时把说明 append 进 out 而不中断。"""
+    try:                                       # 单条损坏不中断整条撤销链
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        p = Path(root) / rec["path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        out.append(f"跳过损坏的快照记录 {f.name}")
+        return
+    if rec.get("kind") == "dir":
+        store = _dir(root) / rec["store"]
+        if p.exists():
+            shutil.rmtree(p)
+        if store.is_dir():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(store, p)
+            out.append(f"已还原目录 {rec['path']}（回到 {rec['time']} 之前）")
+        else:
+            out.append(f"跳过 {rec['path']}（备份存储缺失）")
+        shutil.rmtree(store.parent, ignore_errors=True)   # 实体备份一并回收
+        f.unlink()
+        return
+    if rec["content"] is None:
+        if p.exists():
+            p.unlink()
+            out.append(f"已删除 {rec['path']}（撤销新建）")
+        else:
+            out.append(f"跳过 {rec['path']}（新建文件已不存在）")
+    else:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(base64.b64decode(rec["content"]))
+        out.append(f"已还原 {rec['path']}（回到 {rec['time']} 之前的内容）")
+    f.unlink()
+
+
 def restore(root, n: int = 1):
     """撤销最近 n 次工具写/改（LIFO），返回描述列表。"""
     files = sorted(_dir(root).glob("*.json"))
     out = []
     for f in files[-n:][::-1]:
-        try:                                       # 单条损坏不中断整条撤销链
-            rec = json.loads(f.read_text(encoding="utf-8"))
-            p = Path(root) / rec["path"]
-        except (OSError, ValueError, KeyError, TypeError):
-            out.append(f"跳过损坏的快照记录 {f.name}")
-            continue
-        if rec.get("kind") == "dir":
-            store = _dir(root) / rec["store"]
-            if p.exists():
-                shutil.rmtree(p)
-            if store.is_dir():
-                p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(store, p)
-                out.append(f"已还原目录 {rec['path']}（回到 {rec['time']} 之前）")
-            else:
-                out.append(f"跳过 {rec['path']}（备份存储缺失）")
-            shutil.rmtree(store.parent, ignore_errors=True)   # 实体备份一并回收
-            f.unlink()
-            continue
-        if rec["content"] is None:
-            if p.exists():
-                p.unlink()
-                out.append(f"已删除 {rec['path']}（撤销新建）")
-            else:
-                out.append(f"跳过 {rec['path']}（新建文件已不存在）")
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(base64.b64decode(rec["content"]))
-            out.append(f"已还原 {rec['path']}（回到 {rec['time']} 之前的内容）")
-        f.unlink()
+        _restore_one(root, f, out)
     return out or ["没有可撤销的快照"]
+
+
+def restore_names(root, names):
+    """按快照文件名精确恢复（测试失败自动回滚用）：只恢复 names 里列出的
+    快照，不碰其它快照。返回描述列表。
+
+    必须**倒序**恢复：每个快照记录的是「该次编辑之前」的内容，同一文件连续
+    多次编辑时，先恢复旧快照会被后续新快照覆盖，最终停在最后一次编辑前而非
+    最早基线。倒序（新→旧）才能逐层回到验证点（与 restore() 的 files[-n:][::-1]
+    语义一致）。"""
+    out = []
+    for name in reversed(names):
+        if not name:
+            continue
+        f = _dir(root) / name
+        if f.exists():
+            _restore_one(root, f, out)
+        else:
+            out.append(f"跳过 {name}（快照已不存在，可能已被淘汰）")
+    return out or ["没有可恢复的快照"]

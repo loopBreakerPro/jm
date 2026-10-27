@@ -252,6 +252,12 @@ class TeamAgent:
         self._coordinator = coordinator
         return coordinator
 
+    def rewind(self, n: int = 1) -> str:
+        """回退总代理的对话（子代理 workspace 状态不动，总代理可重新规划）。"""
+        if self._coordinator is None:
+            return "还没有对话可回退（总代理尚未启动）"
+        return self._coordinator.rewind(n)
+
     def run(self, task: str, images=None):
         try:
             return self._get_coordinator().run(task, images=images)
@@ -353,6 +359,11 @@ def main():
                     print()   # 管道模式补齐提示符换行，避免协议行挂在提示符后
                 if not task or task.lower() in ("exit", "quit"):
                     break
+                if task.strip().startswith("/rewind"):
+                    parts = task.strip().split()
+                    n = max(1, int(parts[1])) if len(parts) > 1 and parts[1].isdigit() else 1
+                    print(team.rewind(n))
+                    continue
                 team.run(task, images=images)
     finally:
         team.close()              # 清理各代理的 MCP 子进程（一次性任务路径同样覆盖）

@@ -41,6 +41,9 @@ from tools import Toolset, _confirm
 
 TASK_SENTINEL = config.TASK_SENTINEL
 
+# 系统注入的 user 消息前缀：这些不是「任务」，回退（rewind）与任务计数时都要排除
+_SYS_MSG_PREFIXES = ("（系统提醒", "（系统检查", "（用户在执行过程中的追加指令")
+
 
 def _stdout_is_tty() -> bool:
     """是否真实终端（决定流式/工具事件走纯文本还是协议行）。"""
@@ -235,6 +238,7 @@ class CodingAgent:
         self._git_note_cached = (_git_note(self.toolset.root)
                                  if self.trust_status == "trusted" else "")
         self._verify_nudges = 0               # "编辑未验证"收尾提醒次数（有界）
+        self._diag_nudges = 0                 # "未解决诊断"收尾提醒次数（有界）
         # 最近会话列表只在启动时算一次，刷新时复用（每次 run 重算会不断打破缓存）
         self._recent_note = (self._recent_sessions_note()
                              if self.trust_status == "trusted" else "")
@@ -377,6 +381,43 @@ class CodingAgent:
     def _persist(self, msg: dict) -> None:
         if self.session_file:
             session.append_event(self.session_file, {"type": "msg", "msg": msg})
+
+    def rewind(self, n: int = 1) -> str:
+        """回退对话：撤销最近 n 个用户任务（回到第 n 个任务之前）。
+
+        只回「对话」，不回「文件」——文件状态由 --undo/snapshot 负责，两者正交
+        （对齐 Claude Code 的 Restore conversation：回退消息、保留当前代码）。
+        被撤销的消息仍在 JSONL 里永久保留（append-only + rewind 标记，resume 重放
+        时自动跳过旁支），因此可随时看回被放弃的路径，也支持连续多次回退。
+        """
+        # 真正的任务 = user 消息且非系统注入（自查提醒/收尾闸门检查/运行中追加
+        # 指令都是 user 消息，但都不算「任务」，不能当回退点，否则回退点会错位）
+        task_idx = [i for i, m in enumerate(self.messages)
+                    if m.get("role") == "user"
+                    and not (isinstance(m.get("content"), str)
+                             and m.get("content", "").startswith(_SYS_MSG_PREFIXES))]
+        if len(task_idx) < n:
+            return (f"没有足够的历史任务可回退（当前 {len(task_idx)} 个任务，"
+                    f"请求回退 {n} 个）")
+        drop_from = task_idx[-n]
+        removed = self.messages[drop_from:]
+        self.messages = self.messages[:drop_from]
+        if self.session_file:
+            session.append_event(self.session_file,
+                                 {"type": "rewind", "drop_from": drop_from})
+        # 回退后刷新「当前任务目标」：取回退后最后一条真正任务，否则清空——
+        # 否则 system prompt 里还挂着被撤销任务的文案，直到下一次 run()
+        remain = [i for i in task_idx if i < drop_from]
+        if remain:
+            last = self.messages[remain[-1]].get("content", "")
+            self._task_text = last if isinstance(last, str) else ""
+        else:
+            self._task_text = ""
+        self._refresh_system_prompt()
+        files = len(self.toolset.changed_paths)
+        return (f"已回退到第 {len(task_idx) - n} 个任务之前，撤销 {len(removed)} 条消息。"
+                f"注意：仅回退对话，文件未回退（当前已改动 {files} 个文件，"
+                f"如需回退文件用 --undo）")
 
     def _emit_status(self, state: str) -> None:
         """通知界面当前活动状态（thinking/idle）——GUI 显示旋转指示器。
@@ -587,6 +628,31 @@ class CodingAgent:
         print(f"  [{self.name}] 收尾检查：有 {pending} 次编辑未经验证，先跑测试再总结")
         return True
 
+    def _diag_gate_on_finish(self) -> bool:
+        """诊断兜底闸门：收尾时若仍有「未解决」的静态诊断（模型可能在长任务里
+        忽略了编辑时的诊断回灌），点名文件+具体诊断再提醒一次（有界，防误报
+        死循环）。诊断是提示而非硬错误——模型可判断误报并忽略。"""
+        try:
+            diags = self.toolset.unresolved_diags()
+        except Exception:
+            return False                        # 闸门是增强，任何意外都不影响主流程
+        if not diags:
+            return False
+        if getattr(self, "_diag_nudges", 0) >= config.DIAG_NUDGES:
+            return False
+        self._diag_nudges = getattr(self, "_diag_nudges", 0) + 1
+        lines = "\n".join(f"  - {rel}: {txt.strip()}"
+                          for rel, txt in sorted(diags.items()))
+        msg = {"role": "user",
+               "content": ("（系统检查）以下文件仍有未解决的静态诊断，请确认是否"
+                           "需要修复（若为误报可忽略并说明）：\n" + lines)}
+        self.messages.append(msg)
+        self._persist(msg)
+        journal.log_event(self.name, "diag_nudge", root=self.toolset.root,
+                          files=len(diags), nudge=self._diag_nudges)
+        print(f"  [{self.name}] 收尾检查：{len(diags)} 个文件有未解决诊断，请确认")
+        return True
+
     def _compose_system_prompt(self) -> str:
         """系统提示的**唯一组装点**：__init__ 与每次刷新共用，保证段落一致。
         旧版两处组装不一致——刷新会把信任警示与最近会话剥掉，
@@ -599,9 +665,17 @@ class CodingAgent:
         if getattr(self, "_plan_active", False):
             import plan as PLAN
             plan_note = PLAN.contract_text(self.toolset.root)
+        # 当前任务目标常驻：放在 system prompt 末尾（注意力最高），每一轮都可见，
+        # 且 system prompt 永不进压缩——长任务里即使历史被折叠，模型也始终看得到
+        # 完整需求，从根本上杜绝"做着做着忘了最初要干什么"。
+        task_note = ""
+        if getattr(self, "_task_text", ""):
+            task_note = ("\n\n# 当前任务目标（务必始终围绕它推进，勿中途偏离或遗忘；"
+                         "除非用户明确改需求，否则不要擅自扩大或缩小范围）\n"
+                         + self._task_text.strip()[:2000])
         return (self._system_base + getattr(self, "_project_note", "")
                 + inject + handoff_note + getattr(self, "_git_note_cached", "")
-                + plan_note + getattr(self, "_recent_note", ""))
+                + plan_note + getattr(self, "_recent_note", "") + task_note)
 
     def _refresh_system_prompt(self):
         """每次 run() 前刷新系统提示的项目指令部分：AGENTS.md 可能已修改，
@@ -642,6 +716,7 @@ class CodingAgent:
         changes_at_start = self.toolset.file_changes
         task = strip_surrogates(task)   # 输入兜底消毒：坏字符不进历史、不发往 API
         self._task_text = task
+        self._refresh_system_prompt()   # 让当前任务目标进入 system prompt（常驻、不压缩）
         self._handoff_extra = self._read_extra_notes()
         self._plan_blocked = False      # 每次任务重新判定，避免上一轮的阻塞标志残留
         imgs, notes = self._sanitize_images(images or [])
@@ -737,6 +812,8 @@ class CodingAgent:
                                 if (not getattr(self, "_no_guidance", False)
                                         and self._inject_guidance()):  # 收尾前到的追加指令
                                     continue
+                                if self._diag_gate_on_finish():
+                                    continue
                                 if self._verify_gate_on_finish():
                                     continue
                                 self.last_turns = turn + 1
@@ -795,6 +872,8 @@ class CodingAgent:
                     continue
                 if (not getattr(self, "_no_guidance", False)
                         and self._inject_guidance()):   # 收尾前到的追加指令，别留到下一轮
+                    continue
+                if self._diag_gate_on_finish():
                     continue
                 if self._verify_gate_on_finish():
                     continue
@@ -1265,7 +1344,8 @@ def main():
             agent.run("按已批准的计划开始实施。完成后总结每步结果。")
         else:
             mode = "（计划模式·只读）" if plan_mode else ("（只读分析模式）" if read_only else "")
-            print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，exit 退出。")
+            print(f"编程智能体已启动{mode}（模型: {agent.model}），输入任务开始，"
+                  f"exit 退出，/rewind [N] 回退最近 N 个任务。")
             while True:
                 try:
                     task, images = parse_task_line(
@@ -1276,6 +1356,9 @@ def main():
                     print()      # 管道模式无回显换行：补齐，避免后续协议行挂在提示符后
                 if not task or task.lower() in ("exit", "quit"):
                     break
+                if task.strip().startswith("/rewind"):
+                    print(agent.rewind(_rewind_n(task)))
+                    continue
                 result = agent.run(task, images=images)
                 if plan_mode and result:
                     _save_plan(result)
@@ -1286,6 +1369,14 @@ def main():
                         break
     finally:
         agent.close()
+
+
+def _rewind_n(task: str) -> int:
+    """解析 /rewind [N] 命令里的回退步数（缺省 1，非法回退 1）。"""
+    parts = task.strip().split()
+    if len(parts) > 1 and parts[1].isdigit():
+        return max(1, int(parts[1]))
+    return 1
 
 
 def _maybe_transition_to_exec(agent):

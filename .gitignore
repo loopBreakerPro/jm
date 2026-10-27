@@ -7,6 +7,7 @@ logs/
 workspace/
 snapshots/
 evals/runs/
+evals/results.jsonl
 
 # Python
 __pycache__/
@@ -32,4 +33,5 @@ settings.json
 reviews/
 .jm/
 .pi/
+.workbuddy/
 _release_notes.md

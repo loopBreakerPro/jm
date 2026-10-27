@@ -123,3 +123,34 @@ def test_cache_aware_prefers_latest(config_module):
     t_new = next(m for m in out if m.get("tool_call_id") == "new1")
     assert t_new["content"].startswith("[已压缩]")       # 新组被折
     assert not t_old["content"].startswith("[已压缩]")   # 老组保留 = 前缀缓存存活
+
+
+def test_summarize_keeps_failure_detail():
+    """压缩失败命令时，必须保留「哪个测试挂了」（尾部 FAILED 行），而非只留首行。"""
+    content = ("exit_code=1\n"
+               "================= test session starts =================\n"
+               "collected 8 items\n"
+               "FAILED tests/test_b.py::test_login - AssertionError: assert 200 == 401\n"
+               "=================== 1 failed, 7 passed ==================")
+    call = {"function": {"name": "run_command",
+                         "arguments": json.dumps({"cmd": "python -m pytest -q"})}}
+    out = compact._summarize(call, content)
+    assert "FAILED tests/test_b.py::test_login" in out
+    assert "AssertionError" in out
+
+
+def test_summarize_keeps_edit_scale():
+    """压缩 edit_file 时保留改动规模（替换 N 处），模型知道改了多少。"""
+    call = {"function": {"name": "edit_file",
+                         "arguments": json.dumps({"path": "src/app.py"})}}
+    out = compact._summarize(call, "已在 src/app.py 替换 3 处（单次原子写入）")
+    assert "edits=3" in out and "effect=edited:src/app.py" in out
+
+
+def test_summarize_keeps_write_scale():
+    """压缩 write_file 时保留字符数。"""
+    call = {"function": {"name": "write_file",
+                         "arguments": json.dumps({"path": "src/util.py"})}}
+    out = compact._summarize(call, "已写入 src/util.py（1024 字符）")
+    assert "chars=1024" in out
+

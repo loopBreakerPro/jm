@@ -83,6 +83,18 @@ def load_session(path):
             meta = event
         elif event.get("type") == "msg":
             messages.append(event["msg"])
+        elif event.get("type") == "rewind":
+            # 对话回退：drop_from 之前保留，之后属于被放弃的旁支（消息仍留在
+            # 文件里，append-only 不删；重放时据此重建"当前活跃分支"）。
+            # 对齐 Claude 的 rewind：分叉不删旧消息，只切活跃链。
+            # drop_from 缺失/非法时**不删任何消息**——默认 0 会清空整个对话，
+            # 属于危险默认值（数据损坏/未来格式变化时静默丢全部历史）。
+            drop_from = event.get("drop_from")
+            if isinstance(drop_from, int) and 0 <= drop_from <= len(messages):
+                del messages[drop_from:]
+            else:
+                print(f"  [session] 忽略无效的 rewind 事件（drop_from="
+                      f"{drop_from!r}）: {path}")
         else:
             raise ValueError(f"未知事件类型 {event.get('type')!r}: {path} 第 {n} 行")
     if meta is None:

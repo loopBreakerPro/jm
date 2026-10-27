@@ -37,6 +37,15 @@ PLAN_ENFORCE_NUDGES = int(os.environ.get("PLAN_ENFORCE_NUDGES", "3"))
 # 收尾闸门："编辑未通过测试验证"最多强推几次先跑测试（有界，防死循环）
 VERIFY_NUDGES = int(os.environ.get("VERIFY_NUDGES", "2"))
 
+# 诊断兜底闸门：收尾时若仍有"未解决"的静态诊断（模型忽略了编辑时的诊断
+# 回灌），点名提醒几次（有界，防误报死循环）。诊断是提示非硬错误。
+DIAG_NUDGES = int(os.environ.get("DIAG_NUDGES", "1"))
+
+# 测试失败自动回滚：测试命令失败且是代码错误（非环境错误）时，自动把
+# 上次验证点之后的编辑回退（用快照精确恢复）。默认关——保留模型自主修复的
+# 能力，避免误伤「模型正要修」的过程；设 1 开启。
+AUTO_ROLLBACK = os.environ.get("AUTO_ROLLBACK", "0") != "0"
+
 # 自动检查点：main 角色每次成功写/改文件后把该文件单独 git commit（默认关）。
 # 只提交被改的那个文件（git commit -- <path>），不碰暂存区其他内容；
 # 非 git 仓库/未配 git 身份/内容无变化时静默跳过（snapshots 仍然兜底）
@@ -130,10 +139,11 @@ COMPACT_GROWTH_LOOKAHEAD = int(os.environ.get("COMPACT_GROWTH_LOOKAHEAD", "2"))
 COMPACT_HEADROOM_FLOOR = int(os.environ.get("COMPACT_HEADROOM_FLOOR", "16000"))
 COMPACT_HEADROOM_MAX_RATIO = float(os.environ.get("COMPACT_HEADROOM_MAX_RATIO", "0.45"))
 # 折叠目标：压到窗口的这个比例（token）。太小会丢失过多上下文（旧值 12k 字符
-# 在 128k 窗口下仅约 4k token，一次压缩几乎清空历史）。
+# 在 128k 窗口下仅约 4k token，一次压缩几乎清空历史）。默认 0.45 偏保守——
+# 主打编程场景宁可多留上下文，避免折叠后丢失关键细节导致"重蹈覆辙"。
 COMPACT_TARGET_RATIO = min(0.8, max(0.1, float(
-    os.environ.get("COMPACT_TARGET_RATIO", "0.35"))))
-RECENT_TURNS = int(os.environ.get("RECENT_TURNS", "6"))
+    os.environ.get("COMPACT_TARGET_RATIO", "0.45"))))
+RECENT_TURNS = int(os.environ.get("RECENT_TURNS", "8"))
 
 # 压缩审计：原始消息在折叠前完整归档（模型只看压缩视图，审计/排障看原始记录）。
 # 归档含敏感原文，排障后应及时删除；设 AUDIT_ARCHIVE=0 可关闭

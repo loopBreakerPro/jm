@@ -206,37 +206,37 @@ class AgentProcess:
         r"|\[恢复\] 引擎重启)")
 
     def _pump(self):
-            try:
-                first_line = True
-                for line in self.proc.stdout:
-                    s = line.rstrip("\n")
-                    self._note_line(s)
-                    if first_line:
-                        self.busy = True            # 引擎开始输出 → 工作中
-                        first_line = False
-                    if not s.strip() or self._HOUSEKEEPING.match(s):
-                        continue
-                    with self.lock:
-                        self.lines.append(s)
-                        self.total += 1
-                        if _APPROVAL_MARK in line:
-                            self.awaiting = True
-                        if s.startswith(config.STATUS_SENTINEL):
-                            try:
-                                st = json.loads(s[len(config.STATUS_SENTINEL):])
-                                self.busy = (st.get("state") == "thinking")
-                            except ValueError:
-                                pass
-            except Exception:
-                pass
-            finally:
+        try:
+            first_line = True
+            for line in self.proc.stdout:
+                s = line.rstrip("\n")
+                self._note_line(s)
+                if first_line:
+                    self.busy = True            # 引擎开始输出 → 工作中
+                    first_line = False
+                if not s.strip() or self._HOUSEKEEPING.match(s):
+                    continue
                 with self.lock:
-                    if self.lines and self.lines[-1] != "(引擎已退出)":
-                        self.lines.append("(引擎已退出)")
-                        self.total += 1
-                    self.awaiting = False
-                    self.busy = False
-                self._docker_rm()          # CLI 被外部杀死时容器可能还在跑
+                    self.lines.append(s)
+                    self.total += 1
+                    if _APPROVAL_MARK in line:
+                        self.awaiting = True
+                    if s.startswith(config.STATUS_SENTINEL):
+                        try:
+                            st = json.loads(s[len(config.STATUS_SENTINEL):])
+                            self.busy = (st.get("state") == "thinking")
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                if self.lines and self.lines[-1] != "(引擎已退出)":
+                    self.lines.append("(引擎已退出)")
+                    self.total += 1
+                self.awaiting = False
+                self.busy = False
+            self._docker_rm()          # CLI 被外部杀死时容器可能还在跑
 
     def _docker_rm(self):
         """强制删除本会话的沙箱容器（--rm 只在容器自然退出时生效）。"""
@@ -757,6 +757,32 @@ class Api:
         self.active = None
 
     # ---- 会话管理 ----
+    @staticmethod
+    def _session_header(file) -> tuple:
+        """会话文件的 (meta, 标题)。标题取首条用户任务首行（前 26 字），
+        历史列表与载入后的活动会话标题共用，保证两处显示一致。"""
+        meta, title = {}, ""
+        try:
+            with open(file, encoding="utf-8", errors="replace") as fh:
+                for i, line in enumerate(fh):
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if ev.get("type") == "meta":
+                        meta = ev
+                    m = ev.get("msg") or {}
+                    if m.get("role") == "user" and m.get("content"):
+                        first = m["content"].strip().splitlines()
+                        if first and not first[0].startswith("("):
+                            title = first[0][:26]
+                            break
+                    if i > 60:
+                        break
+        except Exception:
+            pass
+        return meta, title
+
     def list_sessions(self):
         """当前工作目录的历史会话（最新在前），标题取首条用户任务。"""
         d = Path(self.workdir) / config.SESSION_DIR
@@ -766,23 +792,7 @@ class Api:
                            key=lambda p: p.stat().st_mtime, reverse=True)[:30]
             for f in files:
                 try:
-                    meta, title = {}, ""
-                    with open(f, encoding="utf-8", errors="replace") as fh:
-                        for i, line in enumerate(fh):
-                            try:
-                                ev = json.loads(line)
-                            except ValueError:
-                                continue
-                            if ev.get("type") == "meta":
-                                meta = ev
-                            m = ev.get("msg") or {}
-                            if m.get("role") == "user" and m.get("content"):
-                                first = m["content"].strip().splitlines()
-                                if first and not first[0].startswith("("):
-                                    title = first[0][:26]
-                                    break
-                            if i > 60:
-                                break
+                    meta, title = self._session_header(f)
                     out.append({"file": str(f),
                                 "title": title or "（无任务文本）",
                                 "model": meta.get("model") or "",
@@ -807,7 +817,8 @@ class Api:
         ap = AgentProcess("agent", self.workdir, env_extra=self._active_env(),
                           sandbox=self.get_sandbox())
         ap._resume_file = file
-        ap.title = "（载入）" + Path(file).stem[-14:]
+        _, title = self._session_header(file)
+        ap.title = title or Path(file).stem[-14:]
         ap.backlog = self._transcript_from_file(file)
         self.sessions[key] = ap
         # 不调用 ap.start()——用户发第一条消息时 ensure() 才会惰性启动。
@@ -1132,7 +1143,7 @@ class Api:
                 "msg": f"检查更新失败（{last}）；私有仓库需本机已登录 GitHub"}
 
 
-HTML = """<!DOCTYPE html>
+HTML = r"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <style>
   :root { --bg:#f6f7f9; --panel:#ffffff; --side:#f0f1f4; --line:#e4e7ea; --fg:#24292f;
@@ -1322,6 +1333,18 @@ HTML = """<!DOCTYPE html>
   #f_sugs .sug { padding:6px 10px; font-size:13px; cursor:pointer; }
   #f_sugs .sug:hover { background:var(--sel); color:var(--acc); }
   .closebtn { padding:4px 12px; font-size:12.5px; border-color:var(--line); }
+  #dlg { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
+         z-index:120; align-items:center; justify-content:center; }
+  #dlg .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+               width:min(440px, 86vw); padding:16px 18px; }
+  #dlg h3 { font-size:15px; margin-bottom:10px; }
+  #dlgMsg { font-size:13px; line-height:1.6; color:var(--fg); white-space:pre-wrap;
+            word-break:break-all; max-height:260px; overflow-y:auto; }
+  #dlgInput { width:100%; box-sizing:border-box; border:1px solid var(--line);
+              border-radius:6px; padding:7px 10px; font-size:13px; background:#fff;
+              margin-top:12px; display:none; }
+  #dlgInput:focus { outline:none; border-color:var(--acc); }
+  #dlg .row { display:flex; gap:8px; margin-top:14px; justify-content:flex-end; }
   .closebtn:hover { border-color:#cf222e; color:#cf222e; }
   #chgs { display:none; position:fixed; inset:0; background:rgba(15,20,26,.45);
           z-index:50; align-items:center; justify-content:center; }
@@ -1428,6 +1451,7 @@ HTML = """<!DOCTYPE html>
       <button onclick="reviewChanges()" title="独立审查者复核最近改动（约1-2分钟）">审查</button>
       <button onclick="showChanges()" title="查看文件改动（人工复核）">改动</button>
       <button onclick="showTimeline()" title="执行轨迹：每轮模型/工具调用的耗时与 token">轨迹</button>
+      <button onclick="rewindChat()" title="回退对话：撤销最近的 N 个任务对话（不改动文件，区别于「回滚」）">回退对话</button>
       <button onclick="showUndo()" title="回滚：撤销工具的文件改动（LIFO 快照）">回滚</button>
       <button onclick="copyLog()" title="复制全部输出">复制</button>
       <span class="spacer"></span>
@@ -1527,6 +1551,17 @@ HTML = """<!DOCTYPE html>
     </div>
   </div>
 </div>
+<div id="dlg">
+  <div class="card">
+    <h3 id="dlgTitle">确认</h3>
+    <div id="dlgMsg"></div>
+    <input id="dlgInput" type="text">
+    <div class="row">
+      <button id="dlgCancel">取消</button>
+      <button id="dlgOk" style="border-color:var(--acc); color:var(--acc);">确定</button>
+    </div>
+  </div>
+</div>
 <script>
 window.__jsErrors = [];
 window.onerror = function(msg, src, line){
@@ -1595,11 +1630,29 @@ function showDiffCard(data, container){
   sum.style.fontSize = '12px';
   sum.innerHTML = '<b></b> <small></small>';
   sum.querySelector('b').textContent = data.file;
-  sum.querySelector('small').textContent = '+' + data.added + '/' + '-' + data.deleted;
+  sum.querySelector('small').textContent = '+' + data.added + '/' + '-' + data.deleted
+    + (data.hunks && data.hunks.length > 1 ? ' · ' + data.hunks.length + ' 块' : '');
   det.appendChild(sum);
   const pre = document.createElement('pre');
   pre.className = 'diff';
-  renderDiffLines(pre, data.preview || '');
+  // 逐块渲染：有 hunks 数组时每块标号，单块/无 hunks 时退回整体渲染
+  if(data.hunks && data.hunks.length > 1){
+    data.hunks.forEach(function(h, i){
+      const hdr = document.createElement('div');
+      hdr.className = 'd-hunk';
+      hdr.textContent = '[' + (i + 1) + '] ' + h.header;
+      pre.appendChild(hdr);
+      h.body.forEach(function(line){
+        const row = document.createElement('div');
+        if(line.charAt(0) === '+') row.className = 'd-add';
+        else if(line.charAt(0) === '-') row.className = 'd-del';
+        row.textContent = line.length ? line : ' ';
+        pre.appendChild(row);
+      });
+    });
+  } else {
+    renderDiffLines(pre, data.preview || '');
+  }
   det.appendChild(pre);
   card.appendChild(det);
   container.appendChild(card);
@@ -2049,7 +2102,7 @@ async function selectProject(p){
   const r = await pywebview.api.select_project(p.path);
   log.innerHTML = '';
   if(r.ok && r.trust === 'unknown'){
-    const yes = confirm('首次在此项目使用 pi。信任「' + p.name + '」吗？其 AGENTS.md 等指令文件将注入系统提示词（可能影响智能体行为）。');
+    const yes = await askConfirm('首次在此项目使用 jm。信任「' + p.name + '」吗？其 AGENTS.md 等指令文件将注入系统提示词（可能影响智能体行为）。', '信任项目');
     if(yes){
       await pywebview.api.trust_project(p.path, true);
       add(['[已信任项目] ' + p.name + '，项目指令将注入。']);
@@ -2065,7 +2118,7 @@ async function selectProject(p){
 }
 async function removeProject(p, ev){
   ev.stopPropagation();
-  const yes = confirm('从工作区列表移除「' + p.name + '」？（不会删除磁盘上的任何文件）');
+  const yes = await askConfirm('从工作区列表移除「' + p.name + '」？（不会删除磁盘上的任何文件）', '移除项目');
   if(!yes) return;
   await pywebview.api.remove_project(p.path);
   if(selected === p.path) selected = null;
@@ -2165,6 +2218,8 @@ if(_undoEl) _undoEl.addEventListener('click', function(e){
 });
 document.addEventListener('keydown', function(e){
   if(e.key === 'Escape'){
+    const dlg = document.getElementById('dlg');
+    if(dlg && dlg.style.display === 'flex'){ dlgClose(false); return; }
     const mm = document.getElementById('modelMenu');
     if(mm && mm.style.display === 'block'){ closeModelMenu(); return; }
     if(anyOverlayOpen()) closeTopOverlay();
@@ -2222,7 +2277,7 @@ async function editProv(index){
   showForm(index, {...p, api_key: full});
 }
 async function delProv(index){
-  if(!confirm('删除该提供商？')) return;
+  if(!(await askConfirm('删除该提供商？', '删除提供商'))) return;
   await pywebview.api.delete_provider(index);
   renderProvs();
   refreshModelTag();
@@ -2430,6 +2485,19 @@ async function approvePlan(mode){
   await pywebview.api.send('按已批准的计划开始实施。完成一步就用 update_plan 更新状态。');
   refreshActive(); refreshPlan(); tick();
 }
+async function rewindChat(){
+  if(engineBusy || awaiting){
+    add(['[回退对话] 引擎正在运行，无法回退——请先点右下角 ■ 停止当前任务再回退。']);
+    return;
+  }
+  const n = await askPrompt('回退对话：撤销最近几个任务？\n\n仅回退对话历史，不会改动磁盘上的文件（回文件用「回滚」）。', '1', '回退对话');
+  if(n === null) return;
+  const k = parseInt(n) || 1;
+  if(k < 1 || k > 9){ add(['[回退对话] 请输入 1-9 的数字']); return; }
+  document.getElementById('input').value = '/rewind ' + k;
+  await send();
+}
+
 async function showUndo(){
   const r = await pywebview.api.list_snapshots();
   const box = document.getElementById('snlist'); box.innerHTML = '';
@@ -2447,7 +2515,7 @@ async function showUndo(){
     d.querySelector('.s-p').textContent = s.file;
     d.querySelector('.s-kind').textContent = s.is_new ? '新建' : (s.kind === 'dir' ? '目录' : '文件');
     d.onclick = async function(){
-      if(!confirm('回滚到该快照之前的状态，并撤销其后所有改动？')) return;
+      if(!(await askConfirm('回滚到该快照之前的状态，并撤销其后所有改动？', '回滚'))) return;
       const idx = list.indexOf(s);    // 列表 newest-first：点第 idx 项 = 撤销其后 idx+1 条
       const n = idx + 1;
       await undoSnap(n);
@@ -2463,7 +2531,7 @@ function closeUndo(){
 
 async function undoSnap(n){
   n = parseInt(n) || 1;
-  if(!confirm('撤销最近 ' + n + ' 次工具改动？文件会回到之前的版本。')) return;
+  if(!(await askConfirm('撤销最近 ' + n + ' 次工具改动？文件会回到之前的版本。', '回滚'))) return;
   add(['[回滚中] 正在撤销最近 ' + n + ' 次改动…']);
   const r = await pywebview.api.restore_snapshot(n);
   if(r.ok){
@@ -2651,13 +2719,53 @@ async function checkUpdate(silent){
   }
   if(r.status === 'update'){
     add(['[更新] ' + r.msg + '（点击下载）']);
-    if(r.url && confirm(r.msg + ' 是否打开下载页？')) window.open(r.url);
+    if(r.url && await askConfirm(r.msg + ' 是否打开下载页？', '发现新版本')) window.open(r.url);
   }
   if(r.status === 'error' && !silent){
     add(['[更新] ' + r.msg]);
   }
 }
 let VERSION = '';
+
+// 自定义模态对话框：pywebview 的 WebView 默认不启用原生 alert/confirm/prompt
+// （EdgeChromium 下 prompt 直接返回 null、confirm 行为也不稳定，导致「点了没反应」），
+// 统一换成 HTML 模态框——跨平台一致、样式可控、与整体 UI 风格统一。
+let dlgResolve = null;
+function askConfirm(msg, title){
+  return new Promise(function(resolve){
+    document.getElementById('dlgTitle').textContent = title || '确认';
+    document.getElementById('dlgMsg').textContent = msg;
+    document.getElementById('dlgInput').style.display = 'none';
+    dlgResolve = resolve;
+    document.getElementById('dlg').style.display = 'flex';
+    document.getElementById('dlgOk').focus();
+  });
+}
+function askPrompt(msg, def, title){
+  return new Promise(function(resolve){
+    document.getElementById('dlgTitle').textContent = title || '输入';
+    document.getElementById('dlgMsg').textContent = msg;
+    const inp = document.getElementById('dlgInput');
+    inp.style.display = 'block';
+    inp.value = def || '';
+    dlgResolve = function(ok){ resolve(ok ? inp.value : null); };
+    document.getElementById('dlg').style.display = 'flex';
+    inp.focus(); inp.select();
+  });
+}
+function dlgClose(ok){
+  document.getElementById('dlg').style.display = 'none';
+  if(dlgResolve){ const r = dlgResolve; dlgResolve = null; r(ok); }
+}
+document.getElementById('dlgOk').addEventListener('click', function(){ dlgClose(true); });
+document.getElementById('dlgCancel').addEventListener('click', function(){ dlgClose(false); });
+document.getElementById('dlgInput').addEventListener('keydown', function(e){
+  if(e.key === 'Enter'){ e.preventDefault(); dlgClose(true); }
+  else if(e.key === 'Escape'){ dlgClose(false); }
+});
+document.getElementById('dlg').addEventListener('click', function(e){
+  if(e.target === this) dlgClose(false);      // 点遮罩取消
+});
 
 function copyText(text){
   var ta = document.createElement('textarea');
@@ -2732,7 +2840,7 @@ async function refreshProjects(){
         it.onclick = function(){ loadSess(s.file); };
         it.children[2].onclick = async function(ev){
           ev.stopPropagation();
-          if(!confirm('删除该会话？')) return;
+          if(!(await askConfirm('删除该会话？', '删除会话'))) return;
           await pywebview.api.delete_session(s.file);
           refreshProjects();
         };
@@ -2749,7 +2857,7 @@ async function refreshProjects(){
         clr.style.color = '#cf222e';
         clr.textContent = '清除全部 ' + ss.length + ' 个会话';
         clr.onclick = async function(){
-          if(!confirm('永久删除该项目全部 ' + ss.length + ' 个历史会话？不可恢复。')) return;
+          if(!(await askConfirm('永久删除该项目全部 ' + ss.length + ' 个历史会话？不可恢复。', '清除会话'))) return;
           const r = await pywebview.api.delete_sessions();
           add(['[会话清理] 已删除 ' + r.count + ' 个会话']);
           refreshProjects();

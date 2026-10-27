@@ -12,22 +12,22 @@ def _ts(tmp_path, role="main"):
     return Toolset(tmp_path, role, name="test")
 
 def test_diff_review_skips_worker(tmp_path):
-    """非 main 角色直接返回空（workers 已被 _guard_paths 拦截，走不到这里）。"""
+    """非 main 角色直接返回 (空, 新内容)。"""
     ts = _ts(tmp_path, role="worker")
     r = ts._diff_review(tmp_path / "x.py", "old", "new")
-    assert r == ""
+    assert r == ("", "new")
 
 def test_diff_review_accepts_main(tmp_path, monkeypatch):
     ts = _ts(tmp_path, role="main")
     monkeypatch.setattr(_tmod, "_confirm", lambda prompt: True)
     r = ts._diff_review(tmp_path / "x.py", "", "print(1)\n")
-    assert r == ""
+    assert r == ("", "print(1)\n")
 
 def test_diff_review_rejects_when_user_says_no(tmp_path, monkeypatch):
     ts = _ts(tmp_path, role="main")
     monkeypatch.setattr(_tmod, "_confirm", lambda prompt: False)
     r = ts._diff_review(tmp_path / "x.py", "old", "new")
-    assert "拒绝" in r
+    assert "拒绝" in r[0]
 
 def test_undo_gui_wired():
     import app as A
@@ -79,3 +79,49 @@ def test_edit_file_diff_review_main(tmp_path, monkeypatch):
 def test_tool_copy_button_wired():
     import app as A
     assert "复制" in A.HTML and "clipboard" in A.HTML
+
+
+def test_confirm_non_tty_prints_yn_marker(monkeypatch):
+    """非 TTY（GUI）下 _confirm 必须打印含 [y/N] 的提示行——GUI 审批横幅靠
+    输出里的 [y/N] 文本触发，若置空 prompt 则横幅永不亮、引擎静默阻塞。"""
+    import stdin_broker as sb
+    captured = {}
+
+    class _FakeBroker:
+        def ask(self, prompt):
+            captured["prompt"] = prompt
+            return True
+
+    monkeypatch.setattr(sb, "active", lambda: True)
+    monkeypatch.setattr(sb, "get", lambda: _FakeBroker())
+    monkeypatch.setattr(_tmod, "_is_tty", lambda: False)
+
+    r = _tmod._confirm("⚠ 危险命令，确认执行？[y/N] rm -rf x\n> ")
+    assert r is True
+    assert "[y/N]" in captured["prompt"]          # 关键：保留 [y/N] 供 GUI 检测
+    assert captured["prompt"].endswith("\n")
+    assert ">" not in captured["prompt"]          # 不打印输入提示符
+
+
+def test_cap_hunks_truncates():
+    """_cap_hunks 只用于展示：超出预算的 body 丢弃，保留 hunk 结构；预算充足不截。"""
+    hunks = [
+        {"header": "@@ h1", "body": [" a", " b", " c"]},
+        {"header": "@@ h2", "body": [" d", " e", " f"]},
+        {"header": "@@ h3", "body": [" g", " h"]},
+    ]
+    capped = _tmod._cap_hunks(hunks, max_lines=5)
+    assert len(capped) == 2                        # h3 被整体丢弃
+    assert capped[0]["body"] == [" a", " b", " c"]
+    assert capped[1]["body"] == [" d", " e"]       # h2 截到前 2 行
+    assert _tmod._cap_hunks(hunks, max_lines=100) == hunks
+
+
+def test_ask_hunks_non_tty_falls_back_to_confirm(tmp_path, monkeypatch):
+    """非 TTY（GUI）下多 hunk 审批退化为整体确认：_confirm 真→all，假→None。"""
+    ts = _ts(tmp_path, role="main")
+    monkeypatch.setattr(_tmod, "_is_tty", lambda: False)
+    monkeypatch.setattr(_tmod, "_confirm", lambda prompt: True)
+    assert ts._ask_hunks(tmp_path / "x.py", "+2/-2", 2) == "all"
+    monkeypatch.setattr(_tmod, "_confirm", lambda prompt: False)
+    assert ts._ask_hunks(tmp_path / "x.py", "+2/-2", 2) is None

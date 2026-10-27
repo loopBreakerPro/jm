@@ -46,7 +46,7 @@ def test_verify_full_suite_when_no_mapping(tmp_path):
     ts = _ts(tmp_path)
     ts.changed_paths.add("mystery.py")            # 没有测试引用它
     out = ts.verify()
-    assert "[verify] python -m pytest -q" in out  # 退回全量
+    assert "[verify]" in out and "-m pytest -q" in out  # 退回全量
     assert "passed" in out
 
 

@@ -170,18 +170,102 @@ _WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
                   re.compile(r"^\.(jm|pi)/plan\.json$"),
                   re.compile(r"^\.(jm|pi)/handoff\.md$"))
 _SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
-                 "session.py", "journal.py", "redact.py", "requirements.txt"}
+                 "session.py", "journal.py", "redact.py", "diagnose.py",
+                 "requirements.txt"}
 
 _BOM = b"\xef\xbb\xbf"
 
 
+def split_hunks(diff_lines):
+    """把 unified diff 按 @@ 分段拆成 hunk 列表。每个 hunk = {"header", "body"}。
+    header 是 @@ ... @@ 行，body 是其后到下一个 @@ 前的所有行。"""
+    hunks = []
+    cur = None
+    for line in diff_lines:
+        if line.startswith("@@"):
+            if cur:
+                hunks.append(cur)
+            cur = {"header": line, "body": []}
+        elif cur is not None:
+            cur["body"].append(line)
+        # @@ 之前的 ---/+++ 文件头行忽略（不属任何 hunk）
+    if cur:
+        hunks.append(cur)
+    return hunks
+
+
+def _cap_hunks(hunks, max_lines=300):
+    """截断 hunks 用于 GUI 展示：大文件重写时 diff 有几千行，若全量塞进
+    @@PI-DIFF@@ 会打成一条超长 stdout 行（GUI 解析/渲染负担）。保留 hunk 结构
+    （header + 前若干 body 行），超出预算的丢弃；仅用于展示，不影响 apply_hunks
+    的完整 hunks。"""
+    out, budget = [], max_lines
+    for h in hunks:
+        if budget <= 0:
+            break
+        body = h["body"][:budget]
+        out.append({"header": h["header"], "body": body})
+        budget -= len(body)
+    return out
+
+
+def apply_hunks(old_text: str, new_text: str, hunks: list, sel: str):
+    """按用户选择应用部分 hunks：从 old_text 出发，只应用选中 hunk 的变更。
+
+    用 hunk header 的 ``@@ -old_start,old_count @@`` 行号（1-based）精确重建：
+    选中 hunk 用「context 行 + 新增行」替换原文件对应区间（删除行随之丢弃），
+    未选中的 hunk 保持原样。这样行序天然正确——不再用「从 new_text 反推」的
+    内容匹配（旧实现用首条 context 行当锚点，删除行会插错位置、打乱行序）。
+    返回应用后的文本；sel 非法或 header 无法解析返回 None。"""
+    try:
+        s = sel.strip().lower()
+        if s in ("", "all", "a", "y", "yes"):
+            return new_text
+        chosen = {int(x) - 1 for x in re.split(r"[,\s]+", s) if x}
+    except ValueError:
+        return None
+    if not chosen or any(i < 0 or i >= len(hunks) for i in chosen):
+        return None
+    if chosen == set(range(len(hunks))):
+        return new_text                       # 全选 = 原样
+    result = (old_text or "").splitlines()
+    # 解析每个 hunk 的 old 起始行与行数（unified diff 行号 1-based）
+    parsed = []
+    for idx, h in enumerate(hunks):
+        m = re.match(r"@@ -(\d+)(?:,(\d+))? ", h["header"])
+        if not m:
+            return None                       # header 解析不了 → 放弃，宁可不写错
+        old_start = int(m.group(1))
+        old_count = int(m.group(2)) if m.group(2) else 1
+        parsed.append((idx, old_start, old_count, h))
+    # 从后往前（old_start 降序）处理，前面的改动不干扰后面 hunk 的行号
+    for idx, old_start, old_count, h in sorted(parsed, key=lambda x: x[1],
+                                               reverse=True):
+        if idx not in chosen:
+            continue
+        # context(空格)与新增(+)行保留，删除(-)行丢弃；切片赋值长度可不等
+        replacement = [l[1:] for l in h["body"] if l[:1] in (" ", "+")]
+        start = old_start - 1
+        result[start:start + old_count] = replacement
+    return "\n".join(result)
+
+
 def _confirm(prompt: str) -> bool:
-    """审批确认：yolo 自动批准；GUI 模式走 stdin_broker（不打印提示文本到聊天流）。"""
+    """审批确认：yolo 自动批准；GUI 模式走 stdin_broker。
+
+    非 TTY（GUI/管道）下必须打印含 [y/N] 的提示行——GUI 的审批横幅靠输出里的
+    [y/N] 文本触发（app.py 的 _APPROVAL_MARK 检测）。旧版在这里置空 prompt
+    （ask("")），导致 [y/N] 不出现、横幅永不亮、引擎静默阻塞看起来像卡死。"""
     if config.APPROVAL_MODE == "yolo":
         return True
     import stdin_broker
     if stdin_broker.active():
-        return stdin_broker.get().ask(prompt if _is_tty() else "")
+        if _is_tty():
+            return stdin_broker.get().ask(prompt)
+        # 非 TTY：只打印第一行（含 [y/N] 与必要说明），避免把多行说明和输入
+        # 提示符 "> " 打进聊天流；第一行足以让 GUI 检测到 awaiting
+        first = prompt.splitlines()[0] if prompt else ""
+        return stdin_broker.get().ask(first + "\n")
     return input(prompt).strip().lower() in ("y", "yes")
 
 
@@ -310,6 +394,8 @@ class Toolset:
         self._bg_lock = threading.Lock()
         self._bg_seq = 0
         self.verify_state = None     # {"framework","verified_at"}（惰性探测，见 verify）
+        self._edit_snapshots = []    # 与 file_changes 对齐的快照名列表（回滚未验证编辑用）
+        self._diag_state = {}        # rel_path -> 诊断文本（未解决诊断，收尾闸门兜底用）
         self._extra_ignores = self._load_gitignore()
 
     def _load_gitignore(self):
@@ -421,30 +507,82 @@ class Toolset:
         return None
 
     def _diff_review(self, p, old_text, new_text):
-        """落盘前展示 diff 并要求主代理确认。非 main 角色自动通过。"""
+        """落盘前展示 diff 并要求主代理确认。非 main 角色自动通过。
+
+        除整体确认外，支持「逐块接受/拒绝」：diff 按 hunk 拆分编号，用户在
+        审批应答里输入要**接受**的 hunk 编号（如 `1,3` 或 `all` 或 `n`），
+        引擎据此只应用选中的 hunks。返回 (status, partial_text)：
+        status 为 "" 表示全量接受、非空字符串为拒绝原因、None 表示部分接受
+        （partial_text 为应用选中 hunks 后的内容）。"""
         if self.role != "main":
-            return ""
-        lines = list(difflib.unified_diff(
+            return "", new_text
+        diff_lines = list(difflib.unified_diff(
             (old_text or "").splitlines(), new_text.splitlines(),
-            fromfile="a/" + str(p.name), tofile="b/" + str(p.name)))[:30]
-        if not lines:
-            return ""
-        na = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
-        nd = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
-        full = "\n".join(lines)
+            fromfile="a/" + str(p.name), tofile="b/" + str(p.name)))
+        if not diff_lines:
+            return "", new_text
+        na = sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++"))
+        nd = sum(1 for l in diff_lines if l.startswith("-") and not l.startswith("---"))
         summary = f"+{na}/-{nd}"
+        hunks = split_hunks(diff_lines)
+        full = "\n".join(diff_lines)
         if not _is_tty():
             payload = json.dumps({"file": str(p.name), "added": na,
-                                  "deleted": nd, "preview": full[:2000]},
+                                  "deleted": nd, "preview": full[:2000],
+                                  "hunks": _cap_hunks(hunks)},
                                  ensure_ascii=False)
             print("@@PI-DIFF@@" + payload, flush=True)
         else:
+            body = "\n".join(f"[hunk {i}] {h['header']}\n" + "\n".join(h["body"])
+                             for i, h in enumerate(hunks, 1))
             print(self._truncate(
-                f"  [{self.name}] diff {p.name}: {summary}\n{full}"))
+                f"  [{self.name}] diff {p.name}: {summary}\n{body}"))
+        # 多 hunk 时提示可逐块；单 hunk 直接整体确认
+        if len(hunks) > 1:
+            sel = self._ask_hunks(p, summary, len(hunks))
+            if sel is None:
+                self._note_refusal(f"用户拒绝 diff: {p.name}（{summary}）")
+                return f"用户拒绝本次改动: {p.name}（{summary}；可调整后重试）", None
+            if sel == "all":
+                return "", new_text                # 全量接受
+            partial = apply_hunks(old_text, new_text, hunks, sel)
+            if partial is None:
+                return f"无效的块号选择: {sel}（应为 1..{len(hunks)} 的数字，逗号分隔）", None
+            return None, partial                   # 部分接受
         if not _confirm(f"⚠ 即将修改 {p.name}（{summary}），确认？[y/N]\n"):
             self._note_refusal(f"用户拒绝 diff: {p.name}（{summary}）")
-            return f"用户拒绝本次改动: {p.name}（{summary}；可调整后重试）"
-        return ""
+            return f"用户拒绝本次改动: {p.name}（{summary}；可调整后重试）", None
+        return "", new_text
+
+    def _ask_hunks(self, p, summary, n_hunks):
+        """多 hunk 的逐块审批：返回 "all"（全接受）、"1,3"（接受指定块）、
+        None（拒绝）。yolo 模式自动全接受。
+
+        非 TTY（GUI/管道）没有自由文本输入通道（GUI 只有 y/n 审批按钮），
+        退化为**整体确认**：走 _confirm 打印 [y/N] 让 GUI 检测到 awaiting 并
+        弹审批按钮，y=全接受、n=拒绝——否则引擎会阻塞在 ask_free 读 stdin、
+        界面像卡死，用户发的消息还会被当成块号吃掉。TTY 下才支持逐块选择。"""
+        if config.APPROVAL_MODE == "yolo":
+            return "all"
+        if not _is_tty():
+            if _confirm(f"⚠ 即将修改 {p.name}（{summary}，{n_hunks} 块），确认？[y/N]\n"):
+                return "all"
+            return None
+        prompt = (f"⚠ 修改 {p.name}（{summary}，{n_hunks} 块）："
+                  f"输入要接受的块号（如 1,3），all/回车=全部，n=拒绝 [all]\n")
+        import stdin_broker
+        if stdin_broker.active():
+            ans = stdin_broker.get().ask_free(prompt)
+        else:
+            ans = input(prompt)
+        if ans is None:
+            return None                        # EOF
+        a = ans.strip().lower()
+        if a in ("n", "no"):
+            return None
+        if a in ("", "all", "a", "y", "yes"):
+            return "all"
+        return a
 
     def _guard_paths(self, p: Path, writing: bool):
         """受保护路径：不可变事实（.git/会话/审计日志）与凭据（.env）。
@@ -542,6 +680,28 @@ class Toolset:
                              ensure_ascii=False)
         print(config.EDIT_SENTINEL + payload, flush=True)
 
+    def _diagnose_after_edit(self, p: Path) -> str:
+        """编辑落盘后的静态诊断回灌（对标 LSP 诊断）：检测明显错误并附加到
+        工具返回，让模型立刻看到「这里可能写错了」而不是等测试暴露。诊断只是
+        增强——任何异常都不影响编辑主流程，也不阻断写入。诊断结果同时记入
+        _diag_state，供收尾闸门兜底（模型在长任务里忽略诊断时再点名提醒）。"""
+        try:
+            import diagnose
+            rel = p.relative_to(self.root).as_posix()
+            diag = diagnose.diagnose_after_edit(self.root, rel)
+        except Exception:
+            return ""                       # 诊断失败静默跳过（主流程不受影响）
+        if diag:
+            self._diag_state[rel] = diag
+        else:
+            self._diag_state.pop(rel, None)  # 诊断消失（被修好/重写）→ 移出
+        return diag
+
+    def unresolved_diags(self) -> dict:
+        """当前「未解决」的静态诊断（rel_path -> 诊断文本）。诊断随每次编辑
+        重新计算，被修好的文件会自动移出；收尾闸门据此兜底提醒模型。"""
+        return dict(self._diag_state)
+
     def _cmd_env(self) -> dict:
         """命令子进程环境：净化 + 强制 Python 子进程输出 UTF-8。"""
         env = dict(_child_env())
@@ -633,12 +793,6 @@ class Toolset:
                + ("\n" + body if body else "\n（暂无输出）"))
         return self._truncate(out)
 
-    def manage_services(self, *a, **kw): return "stub"
-
-    def _write_services(self, *a, **kw): pass
-
-    def _settle_background(self, *a, **kw): return ""
-
     def _note_change(self, p: Path, action: str = "edit"):
         """记录成功改动（相对路径），供 reward-hacking 可见性检查。"""
         try:
@@ -647,6 +801,47 @@ class Toolset:
             pass
         if self.role == "main" and config.AUTO_COMMIT:
             self._auto_commit(p, action)
+
+    def _record_snapshot(self, snap, p: Path) -> None:
+        """把本次编辑的快照名记入列表（与 file_changes 对齐）。测试失败自动回滚
+        依赖它：回退「验证点之后」的编辑 = 回退列表里对应位置的快照。"""
+        if snap is not None:
+            self._edit_snapshots.append(snap)
+        else:
+            # 未启用快照（SNAPSHOT_ENABLE=0）时 save() 返回 None：用 None 占位，
+            # 保持 _edit_snapshots 与 file_changes 一一对应（否则回滚切片会错位）
+            self._edit_snapshots.append(None)
+
+    def _rollback_unverified(self) -> str:
+        """测试失败时回退「上次验证点之后」的编辑，返回回滚摘要。
+
+        依据：verified_at = 上次测试通过时的 file_changes 值，之后每次编辑 +1，
+        _edit_snapshots 与 file_changes 一一对应（下标 k-1 是第 k 次编辑的快照名）。
+        回退 = 精确恢复 _edit_snapshots[verified_at:] 里的快照（restore_names 只
+        动这些快照，不碰 shell 操作产生的其它快照）。回滚后把 file_changes 与
+        快照列表截回 verified_at，避免重复回滚。仅 main 角色可自动回滚。"""
+        if self.role != "main":
+            return ""
+        st = self.ensure_verify_state()
+        verified_at = st["verified_at"]
+        n = self.file_changes - verified_at
+        if n <= 0:
+            return ""
+        to_restore = self._edit_snapshots[verified_at:self.file_changes]
+        names = [x for x in to_restore if x]
+        if not names:
+            return ""
+        try:
+            restored = snapshot.restore_names(self.root, names)
+        except Exception as e:
+            return f"\n[自动回滚] 回滚失败: {e}"
+        self.file_changes = verified_at
+        self._edit_snapshots = self._edit_snapshots[:verified_at]
+        journal.log_event(self.name, "rollback", root=self.root,
+                          files=len(names), verified_at=verified_at)
+        detail = "；".join(restored[:5])
+        return (f"\n[自动回滚] 测试失败，已回退验证点之后 {len(names)} 处编辑:"
+                f"{detail}（如需保留改动可用 --undo 前重新评估）")
 
     def _auto_commit(self, p: Path, action: str) -> None:
         """AUTO_COMMIT=1 时把本次改动单独提交为 git 检查点（比快照更强的
@@ -747,20 +942,25 @@ class Toolset:
             _, meta = self._read_text_meta(p)
         if self.role == "main":
             old_text = old_bytes.decode("utf-8", "replace") if old_bytes else ""
-            rejected = self._diff_review(p, old_text, content)
-            if rejected:
-                return rejected
+            status, partial = self._diff_review(p, old_text, content)
+            if status:
+                return status
+            if partial is not None:
+                content = partial                 # 逐块接受：只写入选中的 hunks
+                self._py_check(p, content)        # 部分接受后的内容同样要语法复检
         with _file_lock(p):                   # 与 edit_file 同规则：同文件写入串行化
-            snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
+            snap = snapshot.save(self.root, p.relative_to(self.root).as_posix(), old_bytes)
             self._write_text_meta(p, content, meta)
             self._seen[p] = p.stat().st_mtime_ns
         self.file_changes += 1
+        self._record_snapshot(snap, p)
         self._note_change(p, "write")
         self._log_edit(p, old_bytes.decode("utf-8", "replace") if old_bytes else "", content)
         note = ""
         hits = scan_secrets(content)
         if hits:
             note = f"\n⚠ 写入内容疑似包含敏感信息（{','.join(sorted(set(hits)))}），请确认是否必要"
+        note += self._diagnose_after_edit(p)
         return f"已写入 {p}（{len(content)} 字符）{note}"
 
     def edit_file(self, path: str, old_string: str = None, new_string: str = None,
@@ -847,13 +1047,17 @@ class Toolset:
 
             self._py_check(p, candidate)
             if self.role == "main":
-                rejected = self._diff_review(p, text, candidate)
-                if rejected:
-                    return rejected
-            snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
+                status, partial = self._diff_review(p, text, candidate)
+                if status:
+                    return status
+                if partial is not None:
+                    candidate = partial             # 逐块接受：只写入选中的 hunks
+                    self._py_check(p, candidate)    # 部分接受后的内容同样要语法复检
+            snap = snapshot.save(self.root, p.relative_to(self.root).as_posix(), p.read_bytes())
             self._write_text_meta(p, candidate, meta)
             self._seen[p] = p.stat().st_mtime_ns
             self.file_changes += 1
+            self._record_snapshot(snap, p)
             self._note_change(p)
             self._log_edit(p, text, candidate)
             note = ""
@@ -861,6 +1065,7 @@ class Toolset:
             if hits:
                 note = (f"\n⚠ 新增内容疑似包含敏感信息"
                         f"（{','.join(sorted(set(hits)))}），请确认是否必要")
+            note += self._diagnose_after_edit(p)
             return f"已在 {p} 替换 {len(matches)} 处（单次原子写入）{note}"
 
     @staticmethod
@@ -1064,6 +1269,12 @@ class Toolset:
             if st["framework"] and p.returncode == 0:
                 st["verified_at"] = self.file_changes
             result += self._test_run_summary(cmd, result)   # 改动摘要 + reward-hacking 警示
+            # 测试失败自动回滚（AUTO_ROLLBACK=1 且是代码错误而非环境错误时）：
+            # 把验证点之后的编辑回退，让模型在干净基线上重新分析失败原因
+            if (config.AUTO_ROLLBACK and p.returncode != 0
+                    and not _ENV_ERR.search(out_full)
+                    and self.role == "main"):
+                result += self._rollback_unverified()
         fake_ok = bool(p.returncode == 0 and _FAKE_OK.search(out_full))
         if fake_ok:
             result += ("\n⚠ 疑似假成功：退出码为 0，但输出含错误特征"
@@ -1332,6 +1543,20 @@ class Toolset:
                 out.append(p)
         return out[:20]
 
+    def _python_cmd(self) -> str:
+        """跑 pytest 用的 Python 解释器（检测优先，避免裸 python 用到系统解释器）。
+
+        顺序：项目 env/ 或 .venv/ 虚拟环境（依赖装在这里）→ 当前运行 jm 的解释器。
+        返回未加引号的路径；相对路径由 run_command 以 self.root 为 cwd 解析，
+        兜底的 sys.executable 是绝对路径（调用方加双引号容忍空格）。
+        """
+        for rel in ("env/Scripts/python.exe", "env/bin/python",
+                    ".venv/Scripts/python.exe", ".venv/bin/python"):
+            if (self.root / rel).is_file():
+                return rel
+        import sys
+        return sys.executable
+
     def verify(self, paths=None) -> str:
         """运行受当前改动影响的测试并返回输出。映射规则：测试文件文本里引用了
         改动模块名/路径；映射为空跑全量。测试通过会推进"验证点"——
@@ -1347,13 +1572,14 @@ class Toolset:
             targets.append(self._safe_path(str(rel)))
         if not targets and st["framework"] == "pytest":
             targets = self._affected_tests()
+        py = self._python_cmd()
         if st["framework"] == "npm":
             cmd = "npm test"
         elif targets:
             quoted = " ".join(f'"{t.relative_to(self.root).as_posix()}"' for t in targets)
-            cmd = f"python -m pytest {quoted} -q"
+            cmd = f'"{py}" -m pytest {quoted} -q'
         else:
-            cmd = "python -m pytest -q"
+            cmd = f'"{py}" -m pytest -q'
         # 走 run_command：防护/日志/超时/测试运行摘要/验证点更新全部复用
         return f"[verify] {cmd}\n" + self.run_command(cmd)
 

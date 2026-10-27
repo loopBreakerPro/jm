@@ -28,6 +28,7 @@ ENGINE_SOURCES = (
     "agent.py", "team.py", "config.py", "tools.py", "compact.py", "redact.py",
     "journal.py", "session.py", "snapshot.py", "trust.py", "hooks.py",
     "mcp.py", "review.py", "handoff.py", "stdin_broker.py", "plan.py",
+    "diagnose.py",
 )
 # handoff.py：agent.py 顶层 import；stdin_broker.py：main/工具确认通道；plan.py：计划模式
 
