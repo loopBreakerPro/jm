@@ -54,6 +54,44 @@ def test_load_session_housekeeping_hidden(tmp_path):
     assert list(ap.lines) == ["[助手] 你好", "(引擎已退出)"]
 
 
+def test_busy_driven_by_status_events(tmp_path):
+    """发送/停止按钮的数据源：thinking→忙（停止），idle→空闲（进程存活也能直接发）。
+    修复前按钮只看进程是否存活——引擎跑完一轮回到交互循环等输入时，
+    用户只能"点停止再发送"。"""
+    from types import SimpleNamespace
+    ap = AgentProcess("agent", tmp_path)
+    seen = {}
+
+    def gen():
+        import config as _config
+        yield _config.STATUS_SENTINEL + '{"state": "thinking"}'
+        seen["during"] = ap.busy
+        yield _config.STATUS_SENTINEL + '{"state": "idle"}'
+        seen["after"] = ap.busy
+        yield "[助手] 完成"
+
+    ap.proc = SimpleNamespace(stdout=gen())
+    ap._pump()
+    assert seen["during"] is True                 # thinking → 忙（按钮变停止）
+    assert seen["after"] is False                 # idle → 不忙（可直接发下一条）
+    assert ap.busy is False
+    assert "完成" in "\n".join(ap.lines)          # 非 STATUS 行照常进聊天流
+
+
+def test_poll_includes_busy(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    import app as A
+    api = A.Api()
+    api.workdir = tmp_path
+    k = api.create_session("agent", "ask")
+    api.sessions[k] = AgentProcess("agent", tmp_path)
+    r = api.poll()
+    assert r["busy"] is False and r["running"] is False
+    # JS 侧接线：按钮/状态用 busy 驱动
+    assert "engineBusy = !!r.busy" in A.HTML
+    assert "const stop = awaiting || busy" in A.HTML
+
+
 def test_load_session_transcript_full(tmp_path, monkeypatch):
     """转写包含助手全文与工具结果（修复前只有碎片，看不到回复内容）。"""
     monkeypatch.chdir(tmp_path)

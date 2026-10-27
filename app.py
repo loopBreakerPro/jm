@@ -82,6 +82,8 @@ class AgentProcess:
         self.lines = deque(maxlen=4000)
         self.cursor = 0             # GUI 已取走的行数（累计口径，配合 total）
         self.total = 0              # 累计追加行数（单调递增；环形覆盖后游标仍正确）
+        self.busy = False           # 引擎是否在执行（thinking/idle 事件驱动）；
+                                    # 进程存活 ≠ 在忙——交互循环空闲时仍可发新任务
         self.awaiting = False
         self.lock = threading.Lock()
         self._container = None        # 沙箱容器名（CLI 被强杀时容器可能继续运行）
@@ -213,6 +215,12 @@ class AgentProcess:
                     self.total += 1
                     if _APPROVAL_MARK in line:
                         self.awaiting = True
+                    if s.startswith(config.STATUS_SENTINEL):
+                        try:                # thinking/idle 事件 → 驱动发送/停止按钮
+                            st = json.loads(s[len(config.STATUS_SENTINEL):])
+                            self.busy = (st.get("state") == "thinking")
+                        except ValueError:
+                            pass
         except Exception:
             pass
         finally:
@@ -221,6 +229,7 @@ class AgentProcess:
                     self.lines.append("(引擎已退出)")
                     self.total += 1
                 self.awaiting = False
+                self.busy = False
             self._docker_rm()          # CLI 被外部杀死时容器可能还在跑
 
     def _docker_rm(self):
@@ -674,10 +683,11 @@ class Api:
     def poll(self):
         ap = self.sessions.get(self.active) if self.active else None
         if ap is None:
-            return {"lines": [], "running": False, "awaiting": False}
+            return {"lines": [], "running": False, "awaiting": False, "busy": False}
         return {"lines": ap.drain(),
                 "running": ap.running(),
-                "awaiting": ap.awaiting}
+                "awaiting": ap.awaiting,
+                "busy": bool(ap.busy and ap.running())}
 
     def stop(self):
         ap = self.sessions.get(self.active) if self.active else None
@@ -1716,6 +1726,7 @@ function add(lines){
 const SPIN = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏'];
 let actTimer = null, actLabel = '', actStart = 0, actSpin = 0, thinkText = '';
 let lastLineAt = Date.now(), isRunning = false, pollFails = 0;
+let engineBusy = false;                          // 引擎在执行（thinking/idle 事件驱动）
 function activityStart(label, reset){
   actLabel = label;
   if(reset || !actStart) actStart = Date.now();
@@ -1760,20 +1771,22 @@ function hideThink(){
 }
 function setStatus(r){
   const s = document.getElementById('status');
+  const busy = !!r.busy;                        // 引擎在执行（≠ 进程存活：空闲等待时也能发）
   if(awaiting) s.textContent = '待审批';
-  else if(r) s.textContent = '运行中';
+  else if(busy) s.textContent = '运行中';
   else if(doneAt && Date.now() - doneAt < 60000) s.textContent = '空闲 · 本轮完成';
-  else s.textContent = '空闲';
-  s.className = r ? 'run' : '';
-  // 右下角单按钮：空闲=发送，运行/待审批=停止（Enter 仍可排队追加指令）
+  else s.textContent = r.running ? '待输入' : '空闲';
+  s.className = busy ? 'run' : '';
+  // 右下角单按钮：空闲/待输入=发送；执行中/待审批=停止
+  // （进程存活但空闲时必须能直接发，否则只能"停止再发送"——回归 R68）
   const go = document.getElementById('go');
-  const busy = awaiting || r;
-  go.textContent = busy ? '■' : '➤';
-  go.className = busy ? 'stop' : '';
-  go.title = busy ? '停止引擎进程树' : '发送';
+  const stop = awaiting || busy;
+  go.textContent = stop ? '■' : '➤';
+  go.className = stop ? 'stop' : '';
+  go.title = stop ? '停止引擎进程树' : '发送';
 }
 function goOrStop(){
-  if(awaiting || isRunning){ stopAll(); } else { send(); }
+  if(awaiting || engineBusy){ stopAll(); } else { send(); }
 }
 function effortLabel(e){
   return ({low:'低', medium:'中', high:'最高'})[e] || '';
@@ -1917,7 +1930,7 @@ async function pickActiveProviderModel(){
 async function tick(){
   try {
     const r = await pywebview.api.poll();
-    awaiting = r.awaiting; isRunning = !!r.running;
+    awaiting = r.awaiting; isRunning = !!r.running; engineBusy = !!r.busy;
     if(r.lines && r.lines.length){
       lastLineAt = Date.now();
       if(!stick) unseenAssistant = true;     // 用户没在底部 → 提示有新输出
