@@ -91,8 +91,8 @@ def report(log_path=LOG, evals_path=EVALS) -> str:
                          f"{'PASS' if rs[-1].get('pass') else 'FAIL'}")
         recent, older = evals[-5:], evals[:-5]
         if older:
-            r_rate = sum(1 for e in recent if e["pass"]) / len(recent)
-            o_rate = sum(1 for e in older if e["pass"]) / len(older)
+            r_rate = sum(1 for e in recent if e.get("pass")) / len(recent)
+            o_rate = sum(1 for e in older if e.get("pass")) / len(older)
             trend = "持平" if abs(r_rate - o_rate) < 1e-9 else ("上升" if r_rate > o_rate else "下降")
             lines.append(f"  趋势：最近 5 次 {r_rate:.0%} vs 更早 {o_rate:.0%} → {trend}")
             if trend == "下降":

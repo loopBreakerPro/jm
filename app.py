@@ -159,8 +159,9 @@ class AgentProcess:
                       "CONTEXT_TOKENS", "ALLOW_NETWORK", "NET_ALLOW")}
             vars_ = {k: v for k, v in vars_.items() if v}
             env_file = SB._env_file(vars_)
-            # 容器内的引擎参数（--plan/--read-only/--resume 等）必须透传
-            argv = SB.build_run_command(self.cwd, "agent", env_file,
+            # 容器内的引擎参数（--plan/--read-only/--resume 等）必须透传；
+            # mode 用 self.mode——团队会话 + 沙箱曾静默退化成单代理引擎
+            argv = SB.build_run_command(self.cwd, self.mode, env_file,
                                         engine_args=self._engine_flags())
             run_cwd = None                        # docker CLI 用进程默认目录
             try:
@@ -674,17 +675,20 @@ class Api:
         if key is None:
             key = self.create_session(mode or "agent", approval or "ask")
         meta = self.meta[key]
-        if self.sessions[key] is None:
-            m = mode or meta["mode"]
-            ro = bool(readonly or meta.get("readonly"))
-            ap = AgentProcess("agent" if ro else m, self.workdir,
-                              approval=approval or meta["approval"],
-                              readonly=ro, env_extra=self._active_env(),
-                              sandbox=self.get_sandbox(),
-                              plan_phase=meta.get("plan_phase", ""))
-            if meta.get("resume_file"):
-                ap._resume_file = meta["resume_file"]
-            self.sessions[key] = ap
+        # 惰性创建持会话锁：pywebview 回调多线程，并发 ensure 会各建一个引擎
+        # 进程、后者覆盖前者（孤儿引擎 + 状态错位）
+        with self._slock:
+            if self.sessions[key] is None:
+                m = mode or meta["mode"]
+                ro = bool(readonly or meta.get("readonly"))
+                ap = AgentProcess("agent" if ro else m, self.workdir,
+                                  approval=approval or meta["approval"],
+                                  readonly=ro, env_extra=self._active_env(),
+                                  sandbox=self.get_sandbox(),
+                                  plan_phase=meta.get("plan_phase", ""))
+                if meta.get("resume_file"):
+                    ap._resume_file = meta["resume_file"]
+                self.sessions[key] = ap
         ap = self.sessions[key]
         ap.cwd = self.workdir
         try:
@@ -709,10 +713,14 @@ class Api:
 
     def answer(self, c):
         """审批应答（y/n）：走原始单行通道，不能加任务协议哨兵，
-        否则引擎会把 "y" 当成新任务文本而不是审批答案。"""
+        否则引擎会把 "y" 当成新任务文本而不是审批答案。
+        非审批态直接拒绝——否则点击会被当成字面任务 "y" 发给引擎
+        （web_api.answer 同型守卫已有，桌面此前缺失）。"""
         ap = self.sessions.get(self.active) if self.active else None
         if ap is None:
             return {"ok": False, "msg": "引擎未启动"}
+        if c not in ("y", "n") or not ap.awaiting:
+            return {"ok": False, "msg": "当前没有待审批操作"}
         ok = ap.send(str(c), raw=True)
         return {"ok": ok, "msg": "" if ok else "引擎未运行"}
 

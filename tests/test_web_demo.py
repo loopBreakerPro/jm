@@ -80,6 +80,34 @@ def test_security_headers_on_early_exits(site):
     assert "script-src 'self';" in csp and "unsafe-inline" not in csp
 
 
+def test_concurrent_ensure_creates_one_engine(site):
+    """惰性创建持会话锁：两个线程并发 ensure 只能建一个引擎进程——
+    修复前都看到 None、各建一个，后者覆盖前者（孤儿引擎 + 名额浪费）。"""
+    import threading
+    c, s, app = site
+    h = login(c, s)
+    assert call(c, h, "create_session", ["agent"]).status_code == 200
+    session = next(iter(app.state.auth.logins.values()))
+    api = session.api
+    s.engine_env = {"API_KEY": "offline-key"}    # site fixture 默认无密钥：ensure 会拒
+    created = []
+    import app as _appmod
+
+    def factory(*args, **kwargs):
+        created.append(1)
+        ap = AgentProcess(*args, **kwargs)
+        ap._argv = lambda: [__import__("sys").executable, "-c", "print('x')"]
+        return ap
+    api.factory = factory
+    threads = [threading.Thread(target=lambda: call(c, h, "ensure")) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=20)
+    assert len(created) == 1, f"factory 被调 {len(created)} 次（并发竞态）"
+    assert sum(1 for v in api.sessions.values() if v is not None) == 1
+
+
 def test_main_page_script_nonce(site):
     """主页面 CSP 硬化：script-src 无 unsafe-inline，两个内联脚本块经每请求
     nonce 放行（script 标签与 CSP 头中的 nonce 一致且每次请求轮换）。"""

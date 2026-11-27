@@ -9,10 +9,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def package(destination):
-    modules = """agent app analyze compact config diagnose eval handoff hooks journal mcp
-    plan redact review sandbox session snapshot stdin_broker team tools trust
-    web_api web_app web_auth web_config web_engine web_healthcheck web_workspaces configure_web""".split()
-    files = [ROOT / (name + '.py') for name in modules]
+    # 根目录 *.py 动态推导：显式清单曾漏掉拆分出的 app_html/tools_common，
+    # 打出的包 import 即崩。全部根级 .py 都是引擎/Web 源码，直接全收。
+    files = sorted(ROOT.glob("*.py"))
     files += [ROOT / name for name in (
         'Dockerfile.web', 'compose.web.yaml', '.dockerignore', '.env.web.example',
         'requirements-web.txt', 'requirements-web-test.txt', 'requirements.txt',
@@ -20,7 +19,8 @@ def package(destination):
         'deploy/nginx-jm.conf.example')]
     files += list((ROOT / 'web').glob('*.js')) + list((ROOT / 'web').glob('*.html'))
     files += list((ROOT / 'tests').glob('*.py'))
-    for name in ('bugfix', 'refactor-dedup', 'tdd-fib'):
+    for name in ('bugfix', 'refactor-dedup', 'tdd-fib',
+                 'config-tolerant', 'secret-scrub'):
         for filename in ('task.json', '_check.py'):
             files.append(ROOT / 'evals' / 'tasks' / name / filename)
     if any(not f.is_file() or f.is_symlink() for f in files):

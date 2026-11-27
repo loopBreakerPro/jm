@@ -64,6 +64,12 @@ def _collect_names(tree):
                     names.add(a.asname or a.name)
             self.generic_visit(node)
 
+        def _type_params(self, node):
+            # PEP 695 泛型参数（def f[T] / class C[T] / type X[T]）是 TypeVar/
+            # ParamSpec/TypeVarTuple 节点，不是 Name(Store)，不收集会误报
+            for tp in getattr(node, "type_params", ()) or ():
+                names.add(tp.name)
+
         def visit_FunctionDef(self, node):
             names.add(node.name)
             for arg in node.args.args + node.args.kwonlyargs:
@@ -72,6 +78,7 @@ def _collect_names(tree):
                 names.add(node.args.vararg.arg)
             if node.args.kwarg:
                 names.add(node.args.kwarg.arg)
+            self._type_params(node)
             self.generic_visit(node)
 
         def visit_AsyncFunctionDef(self, node):
@@ -79,6 +86,28 @@ def _collect_names(tree):
 
         def visit_ClassDef(self, node):
             names.add(node.name)
+            self._type_params(node)
+            self.generic_visit(node)
+
+        def visit_TypeAlias(self, node):
+            self._type_params(node)
+            self.generic_visit(node)
+
+        def visit_MatchAs(self, node):
+            # match ... case x as y / case other 的绑定名是字符串属性，
+            # 不是 Name(Store) 节点，不收集会把 case 绑定误报为未定义
+            if node.name:
+                names.add(node.name)
+            self.generic_visit(node)
+
+        def visit_MatchStar(self, node):
+            if node.name:
+                names.add(node.name)
+            self.generic_visit(node)
+
+        def visit_MatchMapping(self, node):
+            if node.rest:
+                names.add(node.rest)
             self.generic_visit(node)
 
         def visit_Name(self, node):
@@ -115,33 +144,10 @@ def _undefined_names(tree, module_names):
     loaded = {}  # name -> lineno
 
     class Walker(ast.NodeVisitor):
-        def visit_FunctionDef(self, node):
-            local = set()
-            # 先收集函数内所有被赋值的名字（含嵌套）作为局部定义
-            for sub in ast.walk(node):
-                if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                    for t in (sub.targets if isinstance(sub, ast.Assign) else [sub.target]):
-                        for n in ast.walk(t):
-                            if isinstance(n, ast.Name):
-                                local.add(n.id)
-                elif isinstance(sub, (ast.For, ast.AsyncFor)):
-                    for n in ast.walk(sub.target):
-                        if isinstance(n, ast.Name):
-                            local.add(n.id)
-                elif isinstance(sub, (ast.With, ast.AsyncWith)):
-                    for item in sub.items:
-                        for n in ast.walk(item.optional_vars):
-                            if isinstance(n, ast.Name):
-                                local.add(n.id)
-                elif isinstance(sub, ast.ExceptHandler) and sub.name:
-                    local.add(sub.name)
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                    if (sub.id not in local and sub.id not in defined
-                            and sub.id not in _BUILTINS and sub.id not in _DYNAMIC_NAMES):
-                        loaded.setdefault(sub.id, sub.lineno)
-            self.generic_visit(node)
-
+        # 实际语义 = _collect_names 的全树 Store 集合比对：visit_Module 直接
+        # ast.walk 全树收集 Load 名（含函数体内），与全树已定义名比对——
+        # 局部赋值名也在 _collect_names 里（全树 walk Store），不会误报。
+        # （原 visit_FunctionDef 局部作用域分支从未被派发，已删除。）
         def visit_Module(self, node):
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):

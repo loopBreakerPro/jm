@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 import config
+import tools
 
 
 def _dir(root) -> Path:
@@ -61,7 +62,14 @@ def save_dir(root, rel_path: str):
     did = f"dir-{time.time_ns():019d}-{uuid.uuid4().hex[:4]}"
     dst = _dir(root) / "_dirs" / did / src.name
     dst.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, dst, dirs_exist_ok=True)
+    # 备份只收实体树：符号链接/目录联接不复制（copytree symlinks=False 会走进
+    # 联接把链接目标内容照单全收，备份反而泄密）；rmtree 删除时本就不会跟随
+    linkset = set(tools.scan_links(src))
+    def _skip_links(directory, names):
+        rel_dir = Path(directory).relative_to(src).as_posix()
+        return [n for n in names
+                if ((rel_dir + "/" + n) if rel_dir != "." else n) in linkset]
+    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_skip_links)
     rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "path": rel_path,
            "kind": "dir", "store": f"_dirs/{did}/{src.name}"}
     name = f"{time.time_ns():019d}-{uuid.uuid4().hex[:4]}.json"

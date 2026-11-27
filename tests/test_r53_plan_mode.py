@@ -148,3 +148,18 @@ def test_engine_emits_thinking_and_idle(tmp_path, monkeypatch, config_module, ca
     out = capsys.readouterr().out
     assert config.STATUS_SENTINEL + '{"state": "thinking"}' in out or "thinking" in out
     assert '"idle"' in out
+def test_load_rejects_corrupted_plan(tmp_path):
+    """手改/半写的 plan.json（steps 缺 status/id 或 steps 是字符串）必须按
+    不存在处理——此前 load() 放行，render 直接取 s['status'] 让
+    --execute-plan 启动即 traceback。"""
+    import plan as _plan
+    d = tmp_path / ".jm"
+    d.mkdir()
+    (d / "plan.json").write_text('{"version":1,"steps":[{"step":"x"}]}',
+                                 encoding="utf-8")
+    loaded = _plan.load(tmp_path)
+    assert loaded and loaded["steps"][0]["status"] == "pending"
+    text = _plan.render(loaded)                     # 修复前 KeyError 'status'
+    assert "x" in text
+    (d / "plan.json").write_text('{"version":1,"steps":"broken"}', encoding="utf-8")
+    assert _plan.load(tmp_path) is None             # 整份拒绝

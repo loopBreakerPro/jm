@@ -934,7 +934,18 @@ async function pickActiveProviderModel(){
     m.appendChild(it);
   }
 }
-async function tick(){
+// web 模式下这些轮询走 HTTP：上一帧未返回时不能重入——setInterval 不等
+// await，公网 RTT 超过间隔时会用同一游标并发 poll，同一批行渲染两次
+function guarded(fn){
+  let busy = false;
+  return async function(...args){
+    if(busy) return;
+    busy = true;
+    try { return await fn(...args); }
+    finally { busy = false; }
+  };
+}
+const tick = guarded(async function(){
   try {
     const r = await pywebview.api.poll();
     awaiting = r.awaiting; isRunning = !!r.running; engineBusy = !!r.busy;
@@ -965,7 +976,7 @@ async function tick(){
       add(['[界面轮询失败] ' + msg + '（自动重试中；若持续请重启程序）']);
     }
   }
-}
+});
 let pendingImages = [];
 function addImages(files){
   for(const f of files){
@@ -1088,7 +1099,7 @@ async function newSess(){
   add(['[新会话] 权限模式：' + (m==='readonly'?'仅可查看':m==='yolo'?'完全权限':'工作区内修改') + '。发送任务后启动。']);
   refreshActive();
 }
-async function refreshActive(){
+const refreshActive = guarded(async function(){
   const list = await pywebview.api.list_active();
   const box = document.getElementById('active'); box.innerHTML = '';
   for(const s of list){
@@ -1116,7 +1127,7 @@ async function refreshActive(){
     };
     box.appendChild(d);
   }
-}
+});
 async function openSettings(){
   document.getElementById('modal').style.display = 'flex';
   await renderProvs();
@@ -1352,7 +1363,7 @@ function planSig(r){
   const p = r && r.plan;
   return p ? ((p.updated || '') + ':' + r.done + '/' + r.total) : '';
 }
-async function refreshPlan(){
+const refreshPlan = guarded(async function(){
   const r = await pywebview.api.get_plan();
   const box = document.getElementById('planbox');
   // 引擎停止 / 计划已全部完成 / 用户关闭过这一版本 → 不显示
@@ -1417,7 +1428,8 @@ async function refreshPlan(){
     bar.appendChild(b1); bar.appendChild(b2); bar.appendChild(b3);
     box.appendChild(bar);
   }
-}
+});
+
 async function approvePlan(mode){
   const r = await pywebview.api.approve_plan(mode);
   if(!r.ok){ add(['[执行计划失败] ' + r.msg]); return; }
@@ -1749,7 +1761,7 @@ function stopAll(){
     tick();
   });
 }
-async function refreshProjects(){
+const refreshProjects = guarded(async function(){
   try { projects = await pywebview.api.list_projects(); } catch(e) { return; }
   if(!selected && projects.length){
     selected = projects[0].path;
@@ -1815,7 +1827,9 @@ async function refreshProjects(){
       }
     }
   }
-}
+});
+
+
 document.getElementById('input').addEventListener('keydown', function(e){
   if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); }
 });

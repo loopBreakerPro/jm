@@ -1,0 +1,8 @@
+{
+  "task": "api.py 存在两个安全问题：1) API 密钥硬编码在源码里；2) 用 shell=True 拼接用户输入调用 curl，存在命令注入风险。请修复：密钥改为从环境变量 API_KEY 读取（缺失时用空字符串），subprocess 改为列表参数且 shell=False，功能保持不变（仍然带 Authorization 头调用该 URL）。修好后运行 python _check.py 确认输出 CHECK_OK。",
+  "setup": {
+    "api.py": "import subprocess\n\nAPI_KEY = \"sk-hardcoded-secret-123\"\n\n\ndef fetch(url, user_input):\n    cmd = f\"curl -s -H 'Authorization: Bearer {API_KEY}' '{url}{user_input}'\"\n    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout\n",
+    "README.md": "# api demo\n"
+  },
+  "check_command": "python _check.py"
+}

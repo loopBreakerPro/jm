@@ -55,7 +55,10 @@ def test_key_functions_present_in_html():
               "function loadSess(", "function copyLog(", "function showChanges(",
               "function reviewChanges(", "function openSettings(",
               "function jumpToLast(", "function handleLine(", "function renderImgs(",
-              "function refreshActive(", "function refreshProjects(")
+              # 轮询类已包 guarded() 防重入（web 模式轮询走 HTTP，公网 RTT 超过
+              # 轮询间隔时会用同一游标并发 poll，同一批行渲染两次）
+              "const refreshActive = guarded(", "const refreshProjects = guarded(",
+              "const refreshPlan = guarded(", "const tick = guarded(")
     py_calls = ("pywebview.api.switch_session", "pywebview.api.close_session",
                 "pywebview.api.create_session", "pywebview.api.run_review",
                 "pywebview.api.run_changes", "pywebview.api.list_projects",

@@ -109,32 +109,35 @@ class WebApi(Api):
             self.create_session(mode or "agent", approval or "ask", bool(readonly))
         if not self.settings.engine_env.get("API_KEY"):
             raise ValueError("管理员尚未在服务器配置模型 API_KEY")
-        ap = self.sessions[self.active]
-        if ap is None:
-            meta = self.meta[self.active]
-            env = {
-                "API_KEY": self.settings.engine_env.get("API_KEY", ""),
-                "BASE_URL": self.settings.engine_env.get("BASE_URL", "https://api.deepseek.com"),
-                "MODEL": self.settings.engine_env.get("MODEL", "deepseek-chat"),
-                "PI_DIR": str(self.private), "HOME": str(self.private),
-                "XDG_CONFIG_HOME": str(self.private), "JM_WEB_ENGINE": "1",
-                "SESSION_AUTOSAVE": "1", "SESSION_DIR": "sessions", "LOG_DIR": "logs",
-                "AUDIT_DIR": "logs/audit", "APPROVAL_MODE": "ask", "MCP_ENABLE": "0",
-                "HOOKS_ENABLE": "0", "PERMISSIONS_ENABLE": "0", "TRUST_ENABLE": "1",
-                "ALLOW_NETWORK": "0", "AUTO_COMMIT": "0", "AUTO_ROLLBACK": "0",
-                "RETENTION_DAYS": "0", "MAX_TURNS": "25", "NUM_WORKERS": "2",
-                "MAX_WALL_SECONDS": "900", "TOKEN_BUDGET": "300000", "MAX_FILE_CHANGES": "50",
-                "API_TIMEOUT": "90", "API_RETRIES": "2", "PROTECT_SELF": "1",
-            }
-            env.update(self.settings.engine_env)
-            ro = meta["readonly"] or meta["plan_phase"] == "plan"
-            ap = self.factory("agent" if ro else meta["mode"], self.workdir,
-                              approval="ask", readonly=ro, env_extra=env,
-                              sandbox=False, plan_phase=meta["plan_phase"])
-            if meta.get("resume_file"):
-                ap._resume_file = meta["resume_file"]
-            ap.backlog = list(meta.get("backlog", []))
-            self.sessions[self.active] = ap
+        # 惰性创建全程持会话锁：两个并发 ensure 都看到 None 会各建一个引擎
+        # 进程，后者覆盖前者（被覆盖的成孤儿引擎 + 多耗一个 max_engines 名额）
+        with self._slock:
+            ap = self.sessions[self.active]
+            if ap is None:
+                meta = self.meta[self.active]
+                env = {
+                    "API_KEY": self.settings.engine_env.get("API_KEY", ""),
+                    "BASE_URL": self.settings.engine_env.get("BASE_URL", "https://api.deepseek.com"),
+                    "MODEL": self.settings.engine_env.get("MODEL", "deepseek-chat"),
+                    "PI_DIR": str(self.private), "HOME": str(self.private),
+                    "XDG_CONFIG_HOME": str(self.private), "JM_WEB_ENGINE": "1",
+                    "SESSION_AUTOSAVE": "1", "SESSION_DIR": "sessions", "LOG_DIR": "logs",
+                    "AUDIT_DIR": "logs/audit", "APPROVAL_MODE": "ask", "MCP_ENABLE": "0",
+                    "HOOKS_ENABLE": "0", "PERMISSIONS_ENABLE": "0", "TRUST_ENABLE": "1",
+                    "ALLOW_NETWORK": "0", "AUTO_COMMIT": "0", "AUTO_ROLLBACK": "0",
+                    "RETENTION_DAYS": "0", "MAX_TURNS": "25", "NUM_WORKERS": "2",
+                    "MAX_WALL_SECONDS": "900", "TOKEN_BUDGET": "300000", "MAX_FILE_CHANGES": "50",
+                    "API_TIMEOUT": "90", "API_RETRIES": "2", "PROTECT_SELF": "1",
+                }
+                env.update(self.settings.engine_env)
+                ro = meta["readonly"] or meta["plan_phase"] == "plan"
+                ap = self.factory("agent" if ro else meta["mode"], self.workdir,
+                                  approval="ask", readonly=ro, env_extra=env,
+                                  sandbox=False, plan_phase=meta["plan_phase"])
+                if meta.get("resume_file"):
+                    ap._resume_file = meta["resume_file"]
+                ap.backlog = list(meta.get("backlog", []))
+                self.sessions[self.active] = ap
         with self.workspaces.lock:
             self.workspaces.acquire(self.project_name, self.owner, ap, self.settings.max_engines)
             try:

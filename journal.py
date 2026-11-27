@@ -60,5 +60,10 @@ def log_event(agent: str, kind: str, root=None, **fields) -> None:
                 os.replace(fp, rotated)
         except OSError:
             pass
-        with open(fp, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        try:
+            with open(fp, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            # 日志被另一进程独占（Windows 常见）：吞掉——日志失败不能被
+            # 当成工具执行失败喂回模型，否则已成功的写操作会被重试
+            pass

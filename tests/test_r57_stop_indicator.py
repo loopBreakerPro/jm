@@ -8,9 +8,12 @@ import app as A
 
 
 def _fn_body(name):
-    """从 HTML 里截取 function name(...){...} 的函数体（大括号配对）。"""
+    """从 HTML 里截取 function name(...){...} 的函数体（大括号配对）。
+    轮询类函数已包 guarded()：const name = guarded(async function(){...})。"""
     src = A.HTML
     m = src.find("function " + name + "(")
+    if m < 0:
+        m = src.find("const " + name + " = guarded(async function(){")
     assert m >= 0, f"缺少函数 {name}"
     i = src.find("{", m)
     assert i >= 0

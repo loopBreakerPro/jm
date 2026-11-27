@@ -16,7 +16,6 @@ class WebSettings:
     max_logins: int = 4
     max_engines: int = 1
     max_sessions: int = 8
-    max_body: int = 24 * 1024 * 1024
     engine_env: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import config
+from agent import CodingAgent
 from types import SimpleNamespace
 import hooks
 from app import AgentProcess
@@ -43,6 +44,27 @@ def test_two_sessions_coexist_independent(tmp_path):
         out2b += "\n".join(s2.drain()); time.sleep(0.1)
     assert "GOT:task-ccc" in out2b
     s2.stop()
+
+
+def test_resume_exec_plan_upgrades_toolset(tmp_path, monkeypatch, config_module):
+    """--execute-plan 恢复计划阶段会话必须升级为主代理：计划阶段 meta 是
+    plan/readonly，原样恢复会让"批准后保留上下文执行"拿到只读工具集，
+    整条主路径（web/桌面 approve_plan 默认 keep）端到端不可用。
+    不带 --execute-plan 的恢复保持只读（不静默升级）。"""
+    import session as _session
+    monkeypatch.chdir(tmp_path)
+    config_module.SESSION_DIR = str(tmp_path / "sessions")
+    config_module.LOG_DIR = "logs"
+    p = _session.new_session_path("plan-phase")
+    _session.write_meta(p, "main", forked_from=None, role="readonly", mode="plan")
+    a = CodingAgent.resume(p, upgrade_exec=True)
+    assert a.toolset.role == "main"
+    reg, _ = a.toolset.build()
+    assert {"write_file", "edit_file", "run_command"} <= set(reg)
+    a.close()
+    b = CodingAgent.resume(p)
+    assert b.toolset.role == "readonly"
+    b.close()
 
 
 def test_peek_multi_consumer_cursor(tmp_path):

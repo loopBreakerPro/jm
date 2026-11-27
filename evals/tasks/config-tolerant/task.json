@@ -1,0 +1,8 @@
+{
+  "task": "settings.py 的 Config.get 在缺键时抛 KeyError，导致程序崩溃。请改造为容错读取：get(key, default=None) 缺键返回默认值，并新增 require(key) 在必需键缺失时抛 ValueError（消息包含键名）。不要改动 load() 的行为。修好后运行 python _check.py 确认输出 CHECK_OK。",
+  "setup": {
+    "settings.py": "class Config:\n    def __init__(self, data):\n        self._data = dict(data)\n\n    def load(self, extra):\n        self._data.update(extra)\n        return self\n\n    def get(self, key):\n        return self._data[key]\n",
+    "app.py": "from settings import Config\n\ncfg = Config({'host': 'localhost'})\n"
+  },
+  "check_command": "python _check.py"
+}

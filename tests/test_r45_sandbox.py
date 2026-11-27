@@ -140,3 +140,12 @@ def test_env_file_cleanup_waits_for_process(tmp_path):
     while time.time() < deadline and ef.exists():
         time.sleep(0.05)
     assert not ef.exists()                   # 结束后清理
+
+
+def test_sandbox_engine_uses_agent_mode(tmp_path):
+    """沙箱启动必须传 self.mode：团队会话 + 沙箱曾硬编码 "agent"，
+    容器里跑的是单代理引擎（无 dispatch/integrate，行为静默退化）。"""
+    from app import AgentProcess
+    ap = AgentProcess("team", tmp_path, sandbox=True)
+    argv = ap._argv()
+    assert any(a.endswith("team.py") for a in argv), argv

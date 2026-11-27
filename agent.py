@@ -349,10 +349,13 @@ class CodingAgent:
         return paths
 
     @classmethod
-    def resume(cls, path) -> "CodingAgent":
+    def resume(cls, path, upgrade_exec: bool = False) -> "CodingAgent":
         """从会话文件恢复：重放历史到内存，后续写入分叉的新文件，原文件不可变。
         角色/模式随 meta 恢复——readonly/计划会话不会升级成全权限主代理
-        （旧会话没有 mode 字段时，按记录的角色最小权限处理）。"""
+        （旧会话没有 mode 字段时，按记录的角色最小权限处理）。
+        upgrade_exec 仅由显式的 --execute-plan 触发：计划阶段会话的 meta 是
+        plan/readonly，原样恢复会让"批准后保留上下文执行"拿到只读工具集，
+        整条主路径不可用（web/桌面 approve_plan 默认 keep 模式都走这里）。"""
         meta, messages = session.load_session(path)
         mode = meta.get("mode") or ""
         role = meta.get("role") or "main"
@@ -360,6 +363,8 @@ class CodingAgent:
             mode = "readonly" if role == "readonly" else "main"
         if role == "worker":
             mode = "readonly"                     # worker 会话按只读恢复（最小权限）
+        if upgrade_exec:
+            mode = "main"                         # 显式批准 → 交回全权限执行
         name = meta.get("name") or "agent"
         toolset = Toolset(Path.cwd(),
                           "readonly" if mode in ("plan", "readonly") else "main",
@@ -1389,7 +1394,7 @@ def main():
         except (FileNotFoundError, ValueError) as e:
             sys.exit(f"无法恢复会话: {e}")
         try:
-            agent = CodingAgent.resume(path)
+            agent = CodingAgent.resume(path, upgrade_exec=exec_plan)
         except (FileNotFoundError, ValueError) as e:
             sys.exit(f"无法恢复会话: {e}")
         rest = argv[2:] if len(argv) > 1 and argv[0] == "--resume" else argv[1:]

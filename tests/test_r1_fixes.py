@@ -1,5 +1,6 @@
 """R1 修复的回归用例：每一项都对应一个已复现过的真实问题。"""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +29,34 @@ def test_search_skips_run_artifacts(tmp_path):
     assert "artifact" not in ws.glob_files("**/*")       # 修复前：混入产物
     assert "artifact" not in ws.repo_map()
     assert "没有匹配" in ws.grep(r"\{\}")
+
+
+def test_env_file_applies_before_constants(tmp_path):
+    """.env 配置必须在模块常量绑定前加载：修复前 RETENTION_DAYS/HOOKS_ENABLE/
+    TRUST_ENABLE 等在 dotenv 之前绑定（setdefault 语义），.env 里的值静默失效
+    （RETENTION_DAYS=0 想关保留期清理，实际仍按 30 天删旧文件）。"""
+    import subprocess
+    code = (
+        "import os, sys\n"
+        "sys.path.insert(0, sys.argv[2])\n"      # chdir 后 -c 的 '' 路径指向 tmp
+        "os.chdir(sys.argv[1])\n"
+        "os.environ['PI_DIR'] = sys.argv[1]\n"
+        "import config\n"
+        "print(config.RETENTION_DAYS, config.TRUST_ENABLE, config.HOOKS_ENABLE)\n"
+    )
+    (tmp_path / ".env").write_text(
+        "RETENTION_DAYS=0\nTRUST_ENABLE=0\nHOOKS_ENABLE=0\n", encoding="utf-8")
+    # conftest 给 pytest 进程设过 TRUST_ENABLE 等真实环境变量：真实环境优先于
+    # .env（setdefault 语义），子进程须先剥掉它们，.env 才是唯一来源
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RETENTION_DAYS", "TRUST_ENABLE", "HOOKS_ENABLE")}
+    env["API_KEY"] = "test-key"
+    repo = str(Path(__file__).resolve().parents[1])
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path), repo],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60, env=env, cwd=repo)
+    assert r.returncode == 0, r.stderr[-300:]
+    assert r.stdout.split() == ["0", "False", "False"], r.stdout
 
 
 def test_venv_not_flagged_but_set_still_is():
@@ -118,3 +147,20 @@ def test_journal_rotation(tmp_path, config_module):
     last = (tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()[-1]
     assert json.loads(last)["kind"] == "next"
     config_module.LOG_ROTATE_MB = 10
+
+
+def test_analyze_tolerates_missing_pass_field(tmp_path, monkeypatch):
+    """results.jsonl 是跨版本追加的 JSONL：任何一条缺 pass 字段的旧记录
+    不能让趋势计算 KeyError 崩掉（此前 e["pass"] 与 e.get("pass") 混用，
+    记录数 >5 进入趋势分支必崩）。"""
+    import json as _json
+    import analyze
+    recs = [{"id": "t", "pass": True} for _ in range(6)]
+    recs.insert(4, {"id": "t"})                    # 一条缺 pass 的旧记录
+    log = tmp_path / "steps.jsonl"
+    log.write_text("", encoding="utf-8")
+    ev = tmp_path / "results.jsonl"
+    ev.write_text("".join(_json.dumps(r, ensure_ascii=False) + "\n" for r in recs),
+                  encoding="utf-8")
+    out = analyze.report(log_path=log, evals_path=ev)
+    assert "t:" in out

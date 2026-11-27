@@ -101,8 +101,11 @@ def create_app(settings=None, process_factory=None):
                 return finish(JSONResponse({"detail": "拒绝跨站请求"}, status_code=403))
             if request.headers.get("content-type", "").split(";", 1)[0] != "application/json":
                 return finish(JSONResponse({"detail": "只接受 JSON 请求"}, status_code=415))
-            # 首版只发送文本，不接受图片/上传；限制实际接收大小，而非信任 Content-Length。
-            limit = min(settings.max_body, 128 * 1024)
+            # 首版只发送文本，不接受图片/上传；请求体硬上限 128KiB（与 nginx
+            # 示例的 client_max_body_size 128k 一致），不可配置——曾有过
+            # max_body 配置项但被 min() 钳死在 128KiB，按名字暗示放宽无效，
+            # 已移除以免误导。限制实际接收大小，而非信任 Content-Length。
+            limit = 128 * 1024
             body = bytearray()
             async for chunk in request.stream():
                 body.extend(chunk)

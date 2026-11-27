@@ -98,7 +98,7 @@ def load_session(path):
         else:
             raise ValueError(f"未知事件类型 {event.get('type')!r}: {path} 第 {n} 行")
     if meta is None:
-        raise ValueError(f"缺少 meta 首行: {path}")
+        raise ValueError(f"会话缺少 meta 行: {path}")
     dropped = _trim_incomplete_tail(messages)
     if dropped:
         print(f"  [session] 会话尾部有未完成的工具调用，已丢弃该组"

@@ -24,12 +24,10 @@ CONTAINER_WORKDIR = "/workspace"
 CONTAINER_APP = "/app"
 
 # 引擎源码文件（构建镜像时需要；冻结 exe 下无法取得）
-ENGINE_SOURCES = (
-    "agent.py", "team.py", "config.py", "tools.py", "compact.py", "redact.py",
-    "journal.py", "session.py", "snapshot.py", "trust.py", "hooks.py",
-    "mcp.py", "review.py", "handoff.py", "stdin_broker.py", "plan.py",
-    "diagnose.py",
-)
+# 引擎源码 = 本目录全部 .py（动态推导）：显式清单曾漏掉拆分出的
+# tools_common.py，镜像能构建但容器启动才炸（ModuleNotFoundError）。
+ENGINE_SOURCES = tuple(sorted(
+    p.name for p in Path(__file__).resolve().parent.glob("*.py")))
 # handoff.py：agent.py 顶层 import；stdin_broker.py：main/工具确认通道；plan.py：计划模式
 
 DOCKERFILE = """FROM python:3.12-slim

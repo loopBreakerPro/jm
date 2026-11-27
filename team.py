@@ -22,7 +22,7 @@ import config
 import snapshot
 from agent import CodingAgent, _stdout_is_tty, parse_task_line
 from redact import redact, strip_surrogates
-from tools import Toolset, _guard_path
+from tools import Toolset, _guard_path, scan_links
 
 WORKER_PROMPT = """你是 jm 团队中的子代理（底层模型由用户配置，被问及身份时如实说明，不要虚构厂商）。你是一个子代理，在完全属于你的独立目录中工作（其他子代理和你互不影响）。
 要求：
@@ -198,6 +198,13 @@ class TeamAgent:
         if guard:
             return guard
         if s.is_dir():
+            links = scan_links(s)
+            if links:
+                # copytree(symlinks=False) 会走进目录联接/符号链接，把 worker
+                # 目录之外的内容照单全收（Windows junction 普通用户免提权即可
+                # 创建）——复制不可信树之前必须拒绝
+                return (f"已拒绝集成：{src} 内含 {len(links)} 个符号链接/目录联接"
+                        f"（防止把 worker 目录之外的内容复制进主项目）: {links[:5]}")
             if d.exists():                # 整树备份（一条记录），不受快照 100 份上限影响
                 snapshot.save_dir(self.root, dest)
             d.mkdir(parents=True, exist_ok=True)
@@ -338,6 +345,14 @@ def main():
     import stdin_broker
     stdin_broker.start()
     argv = sys.argv[1:]
+    # 剥离 --approval-mode（桌面团队会话 yolo 崩溃自动续跑会生成
+    # ["--approval-mode","yolo","--resume",...]，不剥离则 resume 分支永远
+    # 不触发、总代理把参数当任务文本）
+    if "--approval-mode" in argv:
+        i = argv.index("--approval-mode")
+        mode_val = argv[i + 1] if len(argv) > i + 1 else "ask"
+        config.APPROVAL_MODE = "yolo" if mode_val == "yolo" else "ask"
+        argv = argv[:i] + argv[i + 2:]
     if argv and argv[0] in ("-C", "--cd"):           # 切到目标项目文件夹工作
         if len(argv) < 2:
             sys.exit("-C/--cd 需要一个文件夹路径")
@@ -351,7 +366,9 @@ def main():
     if argv and argv[0] == "--resume":
         try:
             team = TeamAgent.resume(argv[1] if len(argv) > 1 else None)
-        except (FileNotFoundError, ValueError, json.JSONDecodeError) as e:
+        except (FileNotFoundError, ValueError, AttributeError) as e:
+            # ValueError 已覆盖 JSONDecodeError；损坏的 team-state.json 若
+            # coordinator 不是 list，_trim_incomplete_tail 抛 AttributeError
             sys.exit(f"无法恢复团队状态: {e}")
         rest = argv[2:] if len(argv) > 1 else []
         print("已恢复团队状态（总代理与已建子代理的记忆），继续下指令。")

@@ -12,6 +12,7 @@ import re
 import shutil
 import socket
 import subprocess
+import stat
 import sys
 import threading
 import time
@@ -280,13 +281,34 @@ _WRITE_BLOCKED = (re.compile(r"^\.git([/\\]|$)"),
                   # 计划契约/交接笔记：引擎生成，工具不得改写（新旧目录都保护）
                   re.compile(r"^\.(jm|pi)/plan\.json$"),
                   re.compile(r"^\.(jm|pi)/handoff\.md$"))
-_SELF_SOURCES = {"agent.py", "team.py", "tools.py", "compact.py", "config.py",
-                 "session.py", "journal.py", "redact.py", "diagnose.py",
-                 "snapshot.py", "trust.py", "hooks.py", "mcp.py", "review.py",
-                 "handoff.py", "stdin_broker.py", "plan.py", "sandbox.py",
-                 "app.py"}
 # jm 自身安装目录（引擎源码所在目录）：requirements.txt 仅在此目录内受保护，
 # 普通项目的依赖清单应可正常更新（避免反向误伤）
+
+def scan_links(src: Path):
+    """枚举 src 树内的符号链接/目录联接（junction）条目，返回相对 posix 路径。
+    Windows 目录联接 is_symlink() 返回 False，须查 reparse 属性；shutil.copytree
+    （symlinks=False）会走进联接把链接目标的内容照单全收——worker 目录集成、
+    删除前备份等"复制不可信树"的场景必须先过这里。"""
+    out = []
+    root_posix = Path(src)
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root_posix).as_posix()
+        entries = [(d, True) for d in dirnames] + [(f, False) for f in filenames]
+        for name, is_dir in entries:
+            p = Path(dirpath) / name
+            linked = p.is_symlink()
+            if not linked and is_dir and os.name == "nt":
+                try:
+                    linked = bool(os.lstat(p).st_file_attributes
+                                  & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                except OSError:
+                    linked = False
+            if linked:
+                out.append((rel_dir + "/" + name) if rel_dir != "." else name)
+                if is_dir:
+                    dirnames.remove(name)      # 链接目录不深入（目标内容不枚举）
+    return out
+
 def split_hunks(diff_lines):
     """把 unified diff 按 @@ 分段拆成 hunk 列表。每个 hunk = {"header", "body"}。
     header 是 @@ ... @@ 行，body 是其后到下一个 @@ 前的所有行。"""

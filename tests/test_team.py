@@ -1,5 +1,6 @@
 """多智能体：编号校验、并行分配校验、integrate、懒创建、忙碌检查、状态持久化。"""
 import json
+import os
 import shutil
 
 import pytest
@@ -85,3 +86,28 @@ def test_state_save_and_resume(team, tmp_path, config_module):
     assert team2._get_coordinator().messages == team._get_coordinator().messages
     assert team2._get_worker(1).messages == team._get_worker(1).messages
     config_module.SESSION_AUTOSAVE = False
+
+
+def test_team_main_strips_approval_mode(tmp_path):
+    """桌面团队会话 yolo 崩溃自动续跑生成
+    ["--approval-mode","yolo","--resume","..."]——main 必须先剥离
+    --approval-mode 再判 --resume，否则 resume 永远不触发、参数被当任务文本。
+    用损坏的 state 文件判别：resume 分支可达 = 报"无法恢复团队状态"退出。"""
+    import subprocess
+    import sys as _sys
+    from pathlib import Path as _P
+    repo = _P(__file__).resolve().parents[1]
+    (tmp_path / "sessions").mkdir()
+    bad = tmp_path / "sessions" / "team-state.json"
+    bad.write_text("{not-json", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("API_KEY",)}
+    env["API_KEY"] = "test-key"
+    r = subprocess.run(
+        [_sys.executable, "-u", str(repo / "team.py"), "--approval-mode", "yolo",
+         "--resume", str(bad)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=60, cwd=repo, env=env)
+    out = (r.stdout or "") + (r.stderr or "")
+    tail = out[-400:]
+    assert "无法恢复团队状态" in out, f"resume 分支未触发: rc={r.returncode}\n{tail}"

@@ -6,7 +6,30 @@ from pathlib import Path
 # 版本号：桌面版"检查更新"以此与 GitHub Releases 最新 tag 对比
 VERSION = "0.2.3"
 
-# jm 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）；定义见下方 dotenv 段
+# jm 安装目录（凭据/信任决策等随安装目录走，不污染目标项目）
+_HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) \
+    else Path(__file__).resolve().parent
+
+
+def _load_dotenv(path) -> None:
+    if os.environ.get("JM_WEB_ENGINE") == "1":
+        return  # Web 引擎只使用服务器明确注入的配置，绝不读取项目 .env
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+# 必须在下方所有常量绑定之前加载：_load_dotenv 是 setdefault 语义（真实环境
+# 变量优先），.env 只补充未设置的项——若放在常量之后，RETENTION_DAYS/
+# HOOKS_ENABLE/TRUST_ENABLE/STREAM 等将永远拿不到 .env 的值（静默失效）。
+# 当前目录的 .env 只补充覆盖剩余未设置的项（在任意项目文件夹启动也能找到 Key）
+_load_dotenv(_HERE / ".env")
+_load_dotenv(".env")
 
 # 项目信任门：首次在新项目文件夹使用时确认是否信任（其 AGENTS.md 才会注入）。
 # 设 0 可整体关闭（全部视为已信任，不推荐）
@@ -94,28 +117,10 @@ def force_utf8_stdio():
             pass
 
 
-def _load_dotenv(path) -> None:
-    if os.environ.get("JM_WEB_ENGINE") == "1":
-        return  # Web 引擎只使用服务器明确注入的配置，绝不读取项目 .env
-    p = Path(path)
-    if not p.exists():
-        return
-    for line in p.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, _, value = line.partition("=")
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
-
-
 # 凭据/配置优先从 jm 安装目录读取（在任意项目文件夹启动也能找到 Key，不污染目标项目；
-# 打包成 exe 后随 exe 所在目录走）；当前目录的 .env 只补充覆盖剩余未设置的项
-_HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) \
-    else Path(__file__).resolve().parent
-PI_DIR = Path(os.environ.get("PI_DIR") or _HERE)
-# 信任决策/凭据等随安装目录（供 trust.py 等使用）；PI_DIR 环境变量可整体重定向
+# 打包成 exe 后随 exe 所在目录走）；PI_DIR 环境变量可整体重定向
 # （测试隔离依赖它：conftest 设 PI_DIR 后信任写入进临时目录而不是生产库）
-_load_dotenv(_HERE / ".env")
-_load_dotenv(".env")
+PI_DIR = Path(os.environ.get("PI_DIR") or _HERE)
 
 # 默认指向智谱 GLM；换服务商只需在 .env 里改这三个变量（见 README.md）
 API_KEY = os.environ.get("API_KEY") or os.environ.get("OPENAI_API_KEY", "")

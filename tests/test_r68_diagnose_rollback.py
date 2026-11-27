@@ -231,3 +231,26 @@ def test_diag_gate_noop_when_clean(tmp_path):
     a = CodingAgent(toolset=Toolset(tmp_path, "main", name="m"))
     a.close()
     assert a._diag_gate_on_finish() is False     # 无诊断 → 不打断收尾
+
+
+def test_diagnose_no_match_or_typeparam_false_positives(tmp_path):
+    """match/case 绑定与 PEP 695 类型参数不是 Name(Store) 节点——修复前被
+    报为"可能未定义的名字"回灌给模型（与"只报高置信问题"的承诺矛盾）。"""
+    import ast
+    import diagnose as D
+    src = (
+        "def handle(cmd):\n"
+        "    match cmd:\n"
+        "        case 'go':\n"
+        "            other = 1\n"
+        "        case _:\n"
+        "            other = 2\n"
+        "    return other\n"
+        "\n"
+        "def area[T](shape: T) -> T:\n"
+        "    return shape\n"
+    )
+    tree = ast.parse(src)
+    names = D._collect_names(tree)
+    assert {"other", "T"} <= names
+    assert not D._undefined_names(tree, names)

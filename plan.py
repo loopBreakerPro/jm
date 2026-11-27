@@ -41,6 +41,16 @@ def load(root):
         except Exception:
             continue
         if isinstance(data, dict) and data.get("steps"):
+            steps = data["steps"]
+            # 半写/手改损坏的计划按不存在处理（render/progress 直接取键会崩，
+            # --execute-plan 启动即 traceback、contract_text 让每轮系统提示组装崩溃）
+            if (not isinstance(steps, list)
+                    or not all(isinstance(s, dict) and s.get("step") for s in steps)):
+                continue
+            for i, s in enumerate(steps, 1):  # 缺省字段补齐（手改文件常见）
+                s.setdefault("id", i)
+                s.setdefault("status", "pending")
+            data["steps"] = steps
             return data
     return None
 
@@ -152,7 +162,7 @@ def render(plan, marks=True):
     done, total = progress(plan)
     lines = [f"计划（{done}/{total} 完成）" + (f" 目标: {plan['goal']}" if plan.get("goal") else "")]
     for s in plan.get("steps") or []:
-        line = f"  {icon.get(s['status'], '?')} {s['id']}. {s['step']}"
+        line = f"  {icon.get(s.get('status'), '?')} {s.get('id', '?')}. {s.get('step', '')}"
         if s.get("status") == "blocked" and s.get("reason"):
             line += f"（阻塞: {s['reason']}）"
         lines.append(line)

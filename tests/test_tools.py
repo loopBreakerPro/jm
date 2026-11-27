@@ -193,6 +193,23 @@ def test_venv_excluded_by_marker(tmp_path):
     assert "home = x" in ws.read_file("env/pyvenv.cfg")   # 搜索排除 ≠ 访问沙箱
 
 
+def test_grep_py_fallback_excludes_venv(tmp_path, monkeypatch):
+    """无 ripgrep 时的回退扫描复用剪枝遍历：venv 不进，glob 语义与
+    glob_files 一致（*.py 只根目录，sub/*.py 只该层）。"""
+    (tmp_path / "a.py").write_text("target root\n", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.py").write_text("target deep\n", encoding="utf-8")
+    (tmp_path / "env").mkdir()
+    (tmp_path / "env" / "pyvenv.cfg").write_text("home=x\n", encoding="utf-8")
+    (tmp_path / "env" / "v.py").write_text("target venv\n", encoding="utf-8")
+    ws = Toolset(tmp_path, "worker", name="w")
+    monkeypatch.setattr(ws, "_rg_exe", lambda: None)   # 强制回退 _grep_py
+    out = ws.grep("target", "**/*")
+    assert "a.py" in out and "b.py" in out and "v.py" not in out
+    assert "a.py" in ws.grep("target", "*.py") and "b.py" not in ws.grep("target", "*.py")
+    assert "b.py" in ws.grep("target", "sub/*.py") and "a.py" not in ws.grep("target", "sub/*.py")
+
+
 def test_walk_cache_ttl_and_invalidation(tmp_path):
     """_iter_files 结果缓存：TTL 内命中；工具写盘（_note_change）与
     run_command 结束立即失效；过期重扫。外部直接改盘由 TTL 兜底。"""

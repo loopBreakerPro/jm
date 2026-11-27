@@ -62,7 +62,7 @@ from tools_common import (
     _FAKE_OK,
     REFUSAL_MARKERS,
     _ENV_FILE,
-    _SELF_SOURCES,
+    scan_links,
     _WRITE_BLOCKED,
     split_hunks,
     _cap_hunks,
@@ -100,13 +100,13 @@ def _guard_path(root: Path, p: Path, writing: bool):
         if any(rx.search(rel) for rx in _WRITE_BLOCKED):
             return f"受保护路径，禁止修改: {rel}（版本库内部/会话/审计日志是不可变事实）"
         if config.PROTECT_SELF:
-            # 只在 jm 自身源码目录内保护：按文件名匹配会误伤用户项目里
-            # 同名文件（app.py/config.py 是超常见文件名）
-            if p.name in _SELF_SOURCES and root.resolve() == _ENGINE_DIR:
+            # 只在 jm 自身源码目录内保护。按目录整层拦 .py：文件名清单永远追
+            # 不上拆分（曾漏掉新拆出的 tools_common.py/app_html.py = 自我解除
+            # 防护通道）；requirements.txt 单独拦（依赖清单，普通项目同名
+            # 文件不在引擎目录内，不受影响）
+            if (p.suffix == ".py" or p.name == "requirements.txt") \
+                    and root.resolve() == _ENGINE_DIR:
                 return (f"受保护路径: {p.name} 是智能体自身源码，禁止修改"
-                        f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
-            if p.name == "requirements.txt" and root.resolve() == _ENGINE_DIR:
-                return (f"受保护路径: requirements.txt 是智能体自身依赖清单，禁止修改"
                         f"（防止自我解除防护；确需改造本体时设 PROTECT_SELF=0）")
     return None
 
@@ -157,16 +157,29 @@ class Toolset:
         """含 pyvenv.cfg 标记的目录集合（相对 posix 路径）。懒加载一次并缓存：
         IGNORE_DIRS 只硬编码 venv/.venv 两个名字，而虚拟环境目录名任意
         （学生常用 env/、uv 用 .venv/）——本仓 venv 恰好叫 env/ 时，几千个
-        site-packages 文件会混进 glob/grep 结果。rglob 全树找一次标记文件
-        （一次 os 级遍历，之后走缓存）。"""
+        site-packages 文件会混进 glob/grep 结果。带剪枝遍历找标记文件：
+        忽略目录（node_modules/.git 等最重的）不进，发现 venv 后整棵不深入
+        （venv 里不会再嵌套需要识别的 venv）——大仓库首搜不再全树物化。"""
         if self._venv_names is None:
-            found = set()
+            found = []
+            ignored = IGNORE_DIRS | ({"workspace"} if self.role == "main" else set())
             try:
-                for cfg in self.root.rglob("pyvenv.cfg"):
-                    found.add(cfg.parent.relative_to(self.root).as_posix())
+                for dirpath, dirnames, _files in os.walk(self.root):
+                    rel_dir = Path(dirpath).relative_to(self.root).as_posix()
+                    keep = []
+                    for d in dirnames:
+                        if (d in ignored
+                                or any(fnmatch.fnmatch(d, pat)
+                                       for pat in self._extra_ignores)):
+                            continue
+                        if (Path(dirpath) / d / "pyvenv.cfg").exists():
+                            found.append((rel_dir + "/" + d) if rel_dir != "." else d)
+                            continue            # 已识别的 venv 整棵不深入
+                        keep.append(d)
+                    dirnames[:] = sorted(keep)
             except OSError:
                 pass
-            self._venv_names = found
+            self._venv_names = set(found)
         return self._venv_names
 
     # ---------- 内部辅助 ----------
@@ -1700,23 +1713,33 @@ class Toolset:
                               + ("\n[结果已达 100 条上限]" if len(hits) > 100 else ""))
 
     def _grep_py(self, pattern: str, glob: str) -> str:
-        """纯 Python 扫描兜底（无 ripgrep 时）。"""
+        """纯 Python 扫描兜底（无 ripgrep 时）。复用 _iter_files 的剪枝遍历
+        （忽略目录/venv/.gitignore 不进）+ 与 glob_files 相同的锚定 glob 语义——
+        不再用 root.glob(glob) 全量物化（大仓库会把 node_modules 整个 stat 一遍）。
+        命中排序与 rg 路径一致（文件序 + 行序），保证两者结果格式一致。"""
         rx = re.compile(pattern)
-        results = []
-        for p in sorted(self.root.glob(glob)):
+        grx = _glob_to_rx(glob)
+        if grx is None:
+            return f"无效的 glob 模式: {glob}"
+        hits = []
+        for p, rel in self._iter_files():
+            if not grx.fullmatch(rel):
+                continue
             try:
-                if (not p.is_file() or not self._searchable(p)
-                        or p.stat().st_size > 2_000_000):
+                if p.stat().st_size > 2_000_000:
                     continue
                 for n, line in enumerate(
                         p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                     if rx.search(line):
-                        results.append(f"{p.relative_to(self.root)}:{n}: {line.strip()[:200]}")
-                        if len(results) >= 100:
-                            return self._truncate("\n".join(results) + "\n[结果已达 100 条上限]")
+                        hits.append((rel, n, line.strip()[:200]))
             except OSError:
                 continue
-        return self._truncate("\n".join(results)) if results else "没有匹配"
+        if not hits:
+            return "没有匹配"
+        hits.sort(key=lambda t: (t[0], t[1]))
+        results = [f"{rel_}:{n}: {c}" for rel_, n, c in hits[:100]]
+        return self._truncate("\n".join(results)
+                              + ("\n[结果已达 100 条上限]" if len(hits) > 100 else ""))
 
     # ---------- web_fetch（查文档：只读 GET，白名单 + SSRF 防护） ----------
 

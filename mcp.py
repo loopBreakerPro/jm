@@ -129,7 +129,7 @@ class McpClient:
 
     def call(self, name, arguments):
         result = self._request("tools/call", {"name": name, "arguments": arguments or {}})
-        texts = [c.get("text", "") for c in result.get("content", [])
+        texts = [c.get("text", "") for c in (result.get("content") or [])
                  if c.get("type") == "text"]
         joined = "\n".join(t for t in texts if t)
         if result.get("isError"):
