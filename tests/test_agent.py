@@ -35,3 +35,41 @@ def test_readonly_toolset(tmp_path):
     # 只读角色 = 只读工具 + update_plan（计划文件是状态，不是代码）
     assert set(reg) == {"read_file", "glob_files", "grep", "repo_map",
                         "find_symbol", "web_fetch", "update_plan"}
+
+
+def test_no_guidance_agents_never_steal_interrupt(tmp_path, monkeypatch):
+    """_no_guidance 的代理（team worker / agent_task 研究子代理）不得消费共享
+    broker 里的打断指令——争抢队列会把指令路由到错误的代理（team.py 同约束）。"""
+    import queue as _queue
+    from types import SimpleNamespace
+    import stdin_broker
+
+    class StubBroker:
+        def __init__(self):
+            self.q = _queue.Queue()
+        def poll_guidance(self):
+            try:
+                return self.q.get_nowait()
+            except _queue.Empty:
+                return None
+
+    stub = StubBroker()
+    monkeypatch.setattr(stdin_broker, "_broker", stub)   # active()/get() 都走它
+    (tmp_path / "f.txt").write_text("hi", encoding="utf-8")
+    call = SimpleNamespace(id="1", type="function", function=SimpleNamespace(
+        name="read_file", arguments='{"path": "f.txt"}'))
+
+    # 主代理（默认无标记）：指令被取走并作为 steer 返回，队列消费干净
+    a = CodingAgent(toolset=Toolset(tmp_path, "worker", name="m"))
+    stub.q.put("改用方案B")
+    _, steer = a._execute_calls([call])
+    assert steer == "改用方案B"
+    assert stub.poll_guidance() is None
+
+    # worker（_no_guidance=True）：指令留在队列里，原样留给总代理
+    w = CodingAgent(toolset=Toolset(tmp_path, "worker", name="w"))
+    w._no_guidance = True
+    stub.q.put("改用方案B")
+    _, steer2 = w._execute_calls([call])
+    assert steer2 is None
+    assert stub.poll_guidance() == "改用方案B"

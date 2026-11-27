@@ -47,7 +47,13 @@ _PRINT_LOCK = threading.Lock()
 
 # 系统注入的 user 消息前缀：这些不是「任务」，回退（rewind）与任务计数时都要排除
 _SYS_MSG_PREFIXES = ("（系统提醒", "（系统检查", "（用户在执行过程中的追加指令",
-                     "（计划状态")
+                     "（计划状态", "（用户打断")
+
+# 工具执行期间用户打断（steer）后，未执行工具返回的占位结果——保证 API 端
+# tool_call_id 与 tool 结果一一对应（OpenAI 兼容接口要求成对），同时让模型
+# 知道这些工具被取消、应优先响应新指令
+_CANCELLED_TOOL = ("（已取消：用户在工具执行期间发来新指令，本工具未执行。"
+                   "请优先响应用户的新指令，不要继续原计划。）")
 
 
 def _stdout_is_tty() -> bool:
@@ -127,9 +133,6 @@ def _git_note(root) -> str:
                 + "\n（之后可能已变化，需要时用 run_command git status 复核）")
     except Exception:
         return ""
-
-
-    return ""
 
 
 # 只读/计划两种受限模式的系统提示后缀（创建与 --resume 恢复共用一份，防漂移）
@@ -891,11 +894,25 @@ class CodingAgent:
                 else:
                     print()                 # 流式已实时显示，换行收尾即可
                 return msg.content
-            outputs = self._execute_calls(msg.tool_calls)
+            outputs, steer = self._execute_calls(msg.tool_calls)
             for call, output in zip(msg.tool_calls, outputs):
                 self.messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": output})
                 self._persist(self.messages[-1])
+            if steer:                      # 工具执行期间用户打断：注入新指令立即响应
+                text = strip_surrogates(parse_task_line(steer)[0]).strip()
+                if text:
+                    inj = {"role": "user",
+                           "content": ("（用户打断，针对当前任务的新指令，未执行的工具已取消，"
+                                       "请据此调整当前工作，不要重开任务）"
+                                       + chr(10) + text[:2000])}
+                    self.messages.append(inj)
+                    self._persist(inj)
+                    journal.log_event(self.name, "steer", root=self.toolset.root,
+                                      text=text[:200])
+                    print(f"  [{self.name}] 已打断，收到新指令: {text[:80]}")
+                stale_rounds = 0           # 打断是活跃信号，重置打转计数
+                continue
             # 防路径坍塌：每 8 轮注入原始任务自查提醒，抑制长链路目标漂移
             if (turn + 1) % 8 == 0:
                 reminder = {"role": "user",
@@ -1200,14 +1217,40 @@ class CodingAgent:
                               ms=int((time.monotonic() - t0) * 1000))
             return error
 
-    def _execute_calls(self, calls) -> list:
+    def _poll_steering(self):
+        """非阻塞取出一条工具执行期间用户发来的指令（打断用）。返回文本或 None。"""
+        if getattr(self, "_no_guidance", False):
+            return None                 # worker/研究子代理不消化打断指令：争抢共享
+        try:                            # 队列会把指令路由到错误的代理（team.py 同约束）
+            import stdin_broker
+            if not stdin_broker.active():
+                return None
+            return stdin_broker.get().poll_guidance()
+        except Exception:
+            return None
+
+    def _execute_calls(self, calls):
         """执行本轮全部工具调用。只读工具（READONLY_TOOLS）用线程池并发——
         模型一轮常发 3-5 个 read_file/grep/glob，互不依赖且是大仓库的耗时大头；
         写工具严格串行（_file_lock 已保证同文件写入排队）。结果严格按 calls 顺序
-        返回（API 要求 tool_call_id 与 tool 结果一一对应）。"""
+        返回（API 要求 tool_call_id 与 tool 结果一一对应）。
+
+        返回 (results, steer)：steer 为工具执行期间用户发来的打断指令（否则 None）。
+        检测到打断即跳过剩余工具（已执行的照常返回、未执行的填占位 _CANCELLED_TOOL），
+        由主循环把 steer 注入对话，让模型立即响应——对齐 pi.dev 的 Enter 转向语义。"""
         n = len(calls)
+        steer = self._poll_steering()          # 提交前先查一次：一来就有指令则全取消
+        if steer is not None:
+            return [_CANCELLED_TOOL] * n, steer
         if n <= 1 or not any(c.function.name in READONLY_TOOLS for c in calls):
-            return [self._execute(c) for c in calls]
+            results = []
+            for c in calls:
+                steer = self._poll_steering()
+                if steer is not None:
+                    results.extend([_CANCELLED_TOOL] * (n - len(results)))
+                    return results, steer
+                results.append(self._execute(c))
+            return results, None
         from concurrent.futures import ThreadPoolExecutor
         results = [None] * n
         futs = {}
@@ -1215,13 +1258,21 @@ class CodingAgent:
             for i, call in enumerate(calls):
                 if call.function.name in READONLY_TOOLS:
                     futs[i] = ex.submit(self._execute, call)
-            # 写工具在池外串行执行（只读并发不阻塞；写与读无共享写依赖，同文件由锁串行）
+            # 写工具在池外串行执行（只读并发不阻塞；写与读无共享写依赖，同文件由锁串行）。
+            # 每个写工具执行前检查打断：检测到就跳过剩余写工具（只读已提交、无副作用）
             for i, call in enumerate(calls):
-                if i not in futs:
-                    results[i] = self._execute(call)
+                if i in futs:
+                    continue
+                steer = self._poll_steering()
+                if steer is not None:
+                    break
+                results[i] = self._execute(call)
             for i, fut in futs.items():
                 results[i] = fut.result()
-        return results
+        for i in range(n):                     # 被打断跳过的工具：填占位保持成对
+            if results[i] is None:
+                results[i] = _CANCELLED_TOOL
+        return results, steer
 
     @staticmethod
     def _assistant_to_dict(msg) -> dict:

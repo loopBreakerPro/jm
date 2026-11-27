@@ -6,7 +6,14 @@
 - **单智能体**（`python agent.py`）：一个智能体从头干到尾；
 - **多智能体**（`python team.py`）：1 个总代理（规划模型）+ 按需创建的子代理；
 - **可评测**（`python eval.py`）：任务集 + 检查脚本，跑通过率（`evals/results.jsonl`）；
-- **有测试**（`python -m pytest`）：36 个脱机用例覆盖全部防护与机制。
+- **有测试**（`python -m pytest`）：390+ 个脱机用例覆盖全部防护与机制。
+
+## Linux 网页演示版（老师通过浏览器登录）
+
+新增独立 Web 入口，保留原桌面版。部署步骤见 **[Ubuntu/Linux 部署说明](docs/deploy-linux.md)**。
+使用 `Dockerfile.web` 与 `compose.web.yaml`；服务器运行 `python3 configure_web.py` 生成账号与模型配置。
+默认仅监听 `127.0.0.1:8000`，公网使用 HTTPS 反向代理；不要直接开放8000。
+2GB服务器默认一个引擎。此入口面向可信人员短期试用，不是公共多租户代码执行平台。
 
 ## 快速开始
 
@@ -449,7 +456,7 @@ python agent.py --sandbox "检查这个项目的安全问题"
 - **只读模式**（`--read-only`）、**成本估算**（`COST_PER_MTOK_*` 配置后
   run_end 记录 cost_usd）、**缓存感知压缩**（默认新者优先折叠，
   保住 DeepSeek 上下文缓存前缀）；
-- **测试套件**：`tests/` 下 330+ 个 pytest 用例（`pytest.ini` 限定只收集 tests/，
+- **测试套件**：`tests/` 下 390+ 个 pytest 用例（`pytest.ini` 限定只收集 tests/，
   避免把评测产物当测试），覆盖路径沙箱、受保护路径、测试文件防篡改、
   语法预校验、CRLF/BOM 与跨行编辑、mtime、压缩（结构/幂等/自适应/缓存感知）、
   会话往返/分叉、快照、MCP（本地假服务器）、团队校验/恢复、

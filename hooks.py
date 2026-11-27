@@ -21,11 +21,10 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 import config
-from tools import _child_env
+from tools import _child_env, _kill_tree
 
 # 按 mtime 缓存：每次工具调用都重读盘解析纯属浪费（每次 run 有几十次工具调用）
 _cache = {"perm": None, "perm_mtime": None, "hooks": None, "hooks_mtime": None}
@@ -105,6 +104,54 @@ def load_hooks():
     return hooks_cfg
 
 
+def _run_hook(cmd, payload, timeout, grace=2):
+    """运行单个钩子，返回 (returncode | None, stdout, stderr)；None 表示超时。
+
+    不能直接用 subprocess.run(timeout=...)：它超时只杀外层 shell（shell=True 时
+    是 cmd/sh），孙进程仍活着并占着继承来的 stdout/stderr 管道，随后的
+    communicate() 会一直等管道 EOF——实测 timeout=2 要拖到 30 秒（孙进程自己
+    睡完才返回），fail-closed 的时限承诺不成立。
+
+    这里把钩子放进独立进程组/会话，超时用 _kill_tree 杀整棵树（Windows 是
+    taskkill /T，POSIX 是 killpg）；万一孙进程已脱离进程组但仍握着管道，
+    再关掉管道并 kill，保证在 timeout + 2*grace 内有界返回。
+    """
+    env = {**_child_env(), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    kwargs = {"shell": True, "stdin": subprocess.PIPE,
+              "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+              "text": True, "encoding": "utf-8", "errors": "replace", "env": env}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    else:
+        kwargs["start_new_session"] = True   # 独立进程组，_kill_tree 才能 killpg
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        out, err = proc.communicate(payload, timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        # 超时分支只求尽快、有界地撒手：先杀整棵树，再等外壳退出，
+        # 最后关掉管道句柄让可能残留的读线程看到 EOF。
+        _kill_tree(proc.pid)
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=grace)
+            except Exception:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+        return None, "", ""
+
+
 def run_before_tool_call(agent_name: str, tool: str, args_str: str, timeout: int = 10):
     """执行 before_tool_call 钩子。返回 None（放行）或拦截说明字符串。
     fail-closed：非 0 退出码、超时、启动失败一律拦截（见模块注释）。"""
@@ -117,23 +164,16 @@ def run_before_tool_call(agent_name: str, tool: str, args_str: str, timeout: int
         try:
             # 强制 UTF-8：钩子脚本在 cp1252 等非 UTF-8 locale 的机器上
             # print 中文会 UnicodeEncodeError → 退出码非 0 → 被 fail-closed 误拦
-            r_kwargs = {"shell": True, "input": payload, "capture_output": True,
-                        "text": True, "encoding": "utf-8", "errors": "replace",
-                        "timeout": timeout,
-                        "env": {**_child_env(), "PYTHONUTF8": "1",
-                                "PYTHONIOENCODING": "utf-8"}}
-            if sys.platform == "win32":
-                r_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            r = subprocess.run(cmd, **r_kwargs)
-        except subprocess.TimeoutExpired:
-            return f"已被钩子拦截（钩子超时>{timeout}s，fail-closed）: {cmd[:80]}"
+            code, out, err_out = _run_hook(cmd, payload, timeout)
         except Exception as e:
             return f"已被钩子拦截（钩子启动失败，fail-closed）: {type(e).__name__}: {e}"
-        if r.returncode == 2:
-            msg = (r.stdout or "").strip() or "钩子未说明原因"
+        if code is None:
+            return f"已被钩子拦截（钩子超时>{timeout}s，fail-closed）: {cmd[:80]}"
+        if code == 2:
+            msg = (out or "").strip() or "钩子未说明原因"
             return f"已被钩子拦截: {msg[:200]}"
-        if r.returncode != 0:
-            detail = ((r.stdout or "") + (r.stderr or "")).strip()[:120]
-            return (f"已被钩子拦截（钩子退出码 {r.returncode}，fail-closed）: "
+        if code != 0:
+            detail = ((out or "") + (err_out or "")).strip()[:120]
+            return (f"已被钩子拦截（钩子退出码 {code}，fail-closed）: "
                     f"{cmd[:60]} | {detail}")
     return None

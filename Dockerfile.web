@@ -1,0 +1,16 @@
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
+WORKDIR /opt/jm
+COPY requirements-web.txt ./
+RUN pip install -r requirements-web.txt && useradd --uid 10001 --create-home jm && mkdir /data && chown jm:jm /data
+COPY *.py ./
+COPY web/ ./web/
+COPY evals/tasks/ ./evals/tasks/
+USER 10001:10001
+ENV JM_WEB_DATA=/data JM_WEB_MAX_ENGINES=1
+EXPOSE 8000
+# 镜像级健康检查：绕过 compose 直接 docker run 时也有健康态
+# （compose.web.yaml 有同名 healthcheck，会覆盖此处，值保持一致）
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["python", "/opt/jm/web_healthcheck.py"]
+CMD ["python", "-m", "uvicorn", "web_app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log", "--no-proxy-headers"]

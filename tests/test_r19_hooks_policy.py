@@ -132,6 +132,18 @@ def test_hook_timeout_fails_closed(tmp_path, monkeypatch):
     assert out and "fail-closed" in out and "超时" in out
 
 
+def test_hook_timeout_returns_within_bound(tmp_path, monkeypatch):
+    """超时必须真的有界：subprocess.run(timeout=) 只杀外层 shell，孙进程握着
+    管道会让它一直等到孙进程自己睡完（实测 timeout=2 → 30.1s）。
+    这里断言耗时 ≈ timeout，而不是 STUB_HANG 的 30 秒。"""
+    _with_hooks(tmp_path, monkeypatch, {"before_tool_call": [f"{sys.executable} -u -c {json.dumps(STUB_HANG)}"]})
+    start = time.monotonic()
+    out = hooks.run_before_tool_call("a", "grep", "{}", timeout=2)
+    elapsed = time.monotonic() - start
+    assert out and "超时" in out
+    assert elapsed < 8, f"钩子超时未生效，耗时 {elapsed:.1f}s"
+
+
 def test_hook_receives_payload_and_can_target_tool(tmp_path, monkeypatch):
     _with_hooks(tmp_path, monkeypatch, {"before_tool_call": [f"{sys.executable} -u -c {json.dumps(STUB_READ)}"]})
     assert hooks.run_before_tool_call("a", "run_command", '{"cmd": "x"}') is not None  # run_command 被拦

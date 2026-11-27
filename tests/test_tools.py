@@ -1,6 +1,8 @@
 """工具层防护：路径沙箱、受保护路径、测试文件防篡改、语法校验、
 换行符/BOM 保持、mtime 冲突、密钥扫描、repo_map/.gitignore。"""
 import os
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -125,3 +127,84 @@ def test_binary_guard(ws, tmp_path):
     (tmp_path / "b.dat").write_bytes(b"abc\x00def")
     assert "二进制文件" in ws.read_file("b.dat")
     assert "二进制文件" in ws.edit_file("b.dat", "a", "b")
+
+
+def test_py_index_prunes_deleted_files(tmp_path):
+    """符号索引缓存需随文件消失修剪：引擎是长寿进程（Web 版常驻），
+    只增不减会随「建了又删的临时文件」无限增长。"""
+    a = tmp_path / "alpha.py"
+    b = tmp_path / "beta.py"
+    a.write_text("def alpha_fn():\n    pass\n", encoding="utf-8")
+    b.write_text("def beta_fn():\n    pass\n", encoding="utf-8")
+    ws = Toolset(tmp_path, "main", name="m")
+    assert set(ws._py_index()) == {"alpha.py", "beta.py"}
+    b.unlink()
+    idx = ws._py_index()
+    assert set(idx) == {"alpha.py"}
+    assert "beta.py" not in ws._py_index_cache   # 缓存本身也要剪，不只返回值
+
+
+def test_glob_anchored_semantics(tmp_path):
+    """glob_files 需从左锚定（同 pathlib.glob）：Path.match 从右锚定会让
+    "*.py" 递归全仓库、"**/*.py" 反而漏掉根目录文件。"""
+    (tmp_path / "a.py").write_text("x=1", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.py").write_text("x=1", encoding="utf-8")
+    (tmp_path / "sub" / "deep").mkdir()
+    (tmp_path / "sub" / "deep" / "c.py").write_text("x=1", encoding="utf-8")
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / "src").mkdir()
+    (tmp_path / "x" / "src" / "a.py").write_text("x=1", encoding="utf-8")
+    ws = Toolset(tmp_path, "worker", name="w")
+
+    def names(pat):
+        out = ws.glob_files(pat)
+        if "没有匹配" in out:
+            return set()
+        return {l.strip().replace("\\", "/") for l in out.splitlines()}
+
+    assert names("*.py") == {"a.py"}                     # 修复前：递归全仓库
+    assert names("**/*.py") == {"a.py", "sub/b.py",
+                                "sub/deep/c.py", "x/src/a.py"}   # 修复前：漏根文件
+    assert names("sub/**/*.py") == {"sub/b.py", "sub/deep/c.py"}  # ** 可匹配零层
+    assert names("src/*.py") == set()                    # 修复前：命中 x/src/a.py
+    assert names("sub/*.py") == {"sub/b.py"}
+
+
+def test_venv_excluded_by_marker(tmp_path):
+    """虚拟环境按 pyvenv.cfg 标记排除（名字任意）：IGNORE_DIRS 只硬编码
+    venv/.venv，本仓 venv 叫 env/ 时几千个 site-packages 文件混进搜索结果。
+    venv 只是搜索层排除——read_file 不受限。"""
+    (tmp_path / "app.py").write_text("def main():\n    pass\n", encoding="utf-8")
+    venv = tmp_path / "env" / "Lib" / "site-packages"
+    venv.mkdir(parents=True)
+    (tmp_path / "env" / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
+    (venv / "pkg0.py").write_text("def venv_fn():\n    pass\n", encoding="utf-8")
+    nested = tmp_path / "packages" / "sub" / ".venv2"
+    nested.mkdir(parents=True)
+    (nested / "pyvenv.cfg").write_text("home = y\n", encoding="utf-8")
+    (nested / "junk.py").write_text("def venv_fn2():\n    pass\n", encoding="utf-8")
+    ws = Toolset(tmp_path, "worker", name="w")
+    assert "pkg0" not in ws.glob_files("**/*.py")
+    assert "junk" not in ws.glob_files("**/*.py")
+    assert "pkg0" not in ws.grep("venv_fn")
+    assert "junk" not in ws.grep("venv_fn2")
+    assert "pkg0" not in ws.repo_map() and "junk" not in ws.repo_map()
+    assert "home = x" in ws.read_file("env/pyvenv.cfg")   # 搜索排除 ≠ 访问沙箱
+
+
+def test_walk_cache_ttl_and_invalidation(tmp_path):
+    """_iter_files 结果缓存：TTL 内命中；工具写盘（_note_change）与
+    run_command 结束立即失效；过期重扫。外部直接改盘由 TTL 兜底。"""
+    ws = Toolset(tmp_path, "worker", name="w")
+    ws.write_file("a.py", "x=1")
+    assert len(list(ws._iter_files())) == 1
+    assert ws._walk_cache is not None
+    assert len(list(ws._iter_files())) == 1               # TTL 内命中
+    ws._walk_cache = (time.monotonic() - 10, [(tmp_path / "bogus", "bogus.py")])
+    assert {rel for _, rel in ws._iter_files()} == {"a.py"}   # 过期重扫
+    ws._walk_cache = (time.monotonic(), [])               # 新鲜但内容过期的缓存
+    ws.write_file("b.py", "y=1")                          # 工具写 → 立即失效
+    assert {rel for _, rel in ws._iter_files()} == {"a.py", "b.py"}
+    ws.run_command(f'{sys.executable} -c "print(1)"')     # 命令结束 → 失效
+    assert ws._walk_cache is None

@@ -90,6 +90,23 @@ class Broker:
             out.append(line)
         return out
 
+    def poll_guidance(self):
+        """非阻塞取出一条运行中指令（工具执行期间「打断」用）。先 _guidance 再
+        lines，只取一条、不一次性清空——剩余留给收尾的 drain_guidance 当 follow-up。
+        无指令返回 None；孤立审批答案忽略并返回 None。"""
+        try:
+            return self._guidance.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            line = self.lines.get_nowait()
+        except queue.Empty:
+            return None
+        ans = line.strip().lower()
+        if not ans or ans in ("y", "yes", "n", "no"):
+            return None     # 空行（误按回车）与孤立审批答案一样不算打断指令：
+        return line         # 返回非 None 即有真实指令，两个消费方口径才一致
+
     def _get(self):
         while True:
             try:

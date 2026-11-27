@@ -95,6 +95,8 @@ def force_utf8_stdio():
 
 
 def _load_dotenv(path) -> None:
+    if os.environ.get("JM_WEB_ENGINE") == "1":
+        return  # Web 引擎只使用服务器明确注入的配置，绝不读取项目 .env
     p = Path(path)
     if not p.exists():
         return

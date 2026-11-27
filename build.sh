@@ -31,13 +31,27 @@ if [ "${SKIP_RG:-0}" != "1" ] && [ ! -f "$RG_BIN" ]; then
   echo "== 获取 ripgrep（随包分发）=="
   mkdir -p vendor
   RG_VER=14.1.1
-  RG_URL="https://github.com/BurntSushi/ripgrep/releases/download/${RG_VER}/ripgrep-${RG_VER}-x86_64-pc-windows-msvc.zip"
-  if curl -sL "$RG_URL" -o vendor/rg.zip; then
+  RG_ZIP="ripgrep-${RG_VER}-x86_64-pc-windows-msvc.zip"
+  # 直连 GitHub 优先，失败回退国内镜像（gh-proxy.com）
+  RG_URLS=(
+    "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VER}/${RG_ZIP}"
+    "https://gh-proxy.com/https://github.com/BurntSushi/ripgrep/releases/download/${RG_VER}/${RG_ZIP}"
+  )
+  GOT=0
+  for u in "${RG_URLS[@]}"; do
+    if curl -sL --max-time 60 "$u" -o vendor/rg.zip \
+        && "$PY" -c "import zipfile; zipfile.ZipFile('vendor/rg.zip').getinfo('ripgrep-${RG_VER}-x86_64-pc-windows-msvc/rg.exe')" 2>/dev/null; then
+      GOT=1; break
+    fi
+    rm -f vendor/rg.zip
+  done
+  if [ "$GOT" = "1" ]; then
     "$PY" -c "import zipfile; z=zipfile.ZipFile('vendor/rg.zip'); \
-      open('vendor/rg.exe','wb').write([z.read(n) for n in z.namelist() if n.endswith('rg.exe')][0])" \
-      && rm -f vendor/rg.zip && echo "✓ 已获取 rg.exe（$(stat -c%s vendor/rg.exe 2>/dev/null || echo ?) 字节）"
+      open('vendor/rg.exe','wb').write([z.read(n) for n in z.namelist() if n.endswith('rg.exe')][0])"
+    rm -f vendor/rg.zip
+    echo "✓ 已获取 rg.exe（$(stat -c%s vendor/rg.exe 2>/dev/null || echo ?) 字节）"
   else
-    echo "⚠ 下载失败，本次构建不带 rg（grep 回退纯 Python）"
+    echo "⚠ 下载失败，本次构建不带 rg（grep 回退纯 Python；可手动放 vendor/rg.exe）"
     rm -f vendor/rg.zip
   fi
 fi

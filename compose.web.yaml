@@ -1,0 +1,51 @@
+name: jm-demo
+# 密钥走 secrets 挂载（/run/secrets/…），不经 env_file——env 注入的明文对
+# docker inspect 与容器 /proc/1/environ 可读；secrets 文件只进挂载点。
+secrets:
+  jm_web_password:
+    file: .web-secrets/jm_web_password
+  jm_api_key:
+    file: .web-secrets/jm_api_key
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    env_file:
+      - .env.web
+    secrets:
+      - jm_web_password
+      - jm_api_key
+    environment:
+      JM_WEB_DATA: /data
+      JM_WEB_MAX_ENGINES: '1'
+    ports:
+      - '127.0.0.1:8000:8000'
+    volumes:
+      - jm-data:/data
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1100m
+    cpus: 1.5
+    pids_limit: 128
+    stop_grace_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: '5m'
+        max-file: '2'
+    healthcheck:
+      test: ['CMD', 'python', '/opt/jm/web_healthcheck.py']
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+volumes:
+  jm-data:

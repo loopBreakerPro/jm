@@ -17,7 +17,32 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        # requirements-web-test.txt 带 web 栈依赖（fastapi/httpx）：否则
+        # test_web_demo.py 的 importorskip 会让整个 web 测试套件静默跳过
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-web-test.txt
+      - name: Run tests
+        env:
+          API_KEY: test-key
+        run: python -m pytest -q --no-header
+
+  pytest-linux:
+    # web 栈实际部署在 Linux/Docker（Dockerfile.web 基于 python:3.12-slim）：
+    # 部署平台也必须跑测试——平台差异（路径/编码/进程组/symlink 权限）只有
+    # 在对应系统上才暴露。Windows 专属用例（Job Object 等）自带 skipif。
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-web-test.txt
       - name: Run tests
         env:
           API_KEY: test-key

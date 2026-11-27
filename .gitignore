@@ -1,5 +1,8 @@
 # 密钥与本地配置（绝不提交）
 .env
+.env.web
+.web-secrets/
+web-data/
 
 # 运行产物（含完整对话历史与日志，可能带敏感原文）
 sessions/
@@ -14,6 +17,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+env/
 
 # 打包产物
 dist/
@@ -35,3 +39,6 @@ reviews/
 .pi/
 .workbuddy/
 _release_notes.md
+
+# 论文/答辩等本地文档（二进制大文件，不属于源码）
+*.pptx

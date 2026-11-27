@@ -1,0 +1,16 @@
+# Allowlist: never send local credentials, conversations, environments or binaries to Docker.
+**
+!/*.py
+!/requirements-web.txt
+!/Dockerfile.web
+!/web/
+!/web/*.html
+!/web/*.js
+!/evals/
+!/evals/tasks/
+!/evals/tasks/**
+# No bytecode or symlinked local data belong in the image.
+**/__pycache__
+**/*.pyc
+**/.env*
+**/settings.json

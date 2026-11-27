@@ -95,38 +95,74 @@ def count(root) -> int:
     return len(list(d.glob("*.json")))
 
 
+def _safe_restore_path(root, rel):
+    """校验快照里的相对路径仍在 root 内，返回解析后的 Path，非法返回 None。
+    防篡改快照记录（path 含 .. / 绝对路径）导致 --undo 越界写/删到项目外。"""
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        return None
+    if rel.startswith("/") or rel.startswith("\\"):   # posix/Windows 绝对路径
+        return None
+    raw = Path(rel)
+    if raw.is_absolute() or ".." in raw.parts:
+        return None
+    rr = Path(root).resolve()
+    p = root / raw
+    rp = p.resolve()
+    if rp == rr:            # path="." 等解析到项目根本身：合法记录至少是文件/子目录名
+        return None         # （放行会让 dir 记录 rmtree 掉整个项目）
+    if rr not in rp.parents:                          # 符号链接等边角兜底
+        return None
+    return p
+
+
 def _restore_one(root, f: Path, out: list) -> None:
     """恢复单个快照文件（按 rec 内容还原或删除），并把该快照记录删除。
     损坏/缺失时把说明 append 进 out 而不中断。"""
     try:                                       # 单条损坏不中断整条撤销链
         rec = json.loads(f.read_text(encoding="utf-8"))
-        p = Path(root) / rec["path"]
+        p = _safe_restore_path(root, rec.get("path"))
     except (OSError, ValueError, KeyError, TypeError):
         out.append(f"跳过损坏的快照记录 {f.name}")
         return
-    if rec.get("kind") == "dir":
-        store = _dir(root) / rec["store"]
-        if p.exists():
-            shutil.rmtree(p)
-        if store.is_dir():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(store, p)
-            out.append(f"已还原目录 {rec['path']}（回到 {rec['time']} 之前）")
-        else:
-            out.append(f"跳过 {rec['path']}（备份存储缺失）")
-        shutil.rmtree(store.parent, ignore_errors=True)   # 实体备份一并回收
-        f.unlink()
+    if p is None:
+        out.append(f"跳过 {f.name}（快照路径越界，疑似被篡改）")
+        f.unlink()          # 消化掉：路径永远非法的记录不该在每次 undo 反复出现
         return
-    if rec["content"] is None:
-        if p.exists():
-            p.unlink()
-            out.append(f"已删除 {rec['path']}（撤销新建）")
+    try:                                       # 恢复主体同样单条损坏不中断整条撤销链
+        if rec.get("kind") == "dir":
+            store_raw = rec.get("store")
+            store_base = (_dir(root) / "_dirs").resolve()
+            store = (_dir(root) / store_raw).resolve() if isinstance(store_raw, str) else None
+            if store is None or store_base not in store.parents:
+                # 严格包含：store==_dirs 本身也拒绝（下面 rmtree(store.parent) 会删光 snapshots/）
+                out.append(f"跳过 {rec.get('path')}（目录快照存储越界，疑似被篡改）")
+                f.unlink()
+                return
+            if p.exists():
+                shutil.rmtree(p)
+            if store.is_dir():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(store, p)
+                out.append(f"已还原目录 {rec['path']}（回到 {rec['time']} 之前）")
+            else:
+                out.append(f"跳过 {rec['path']}（备份存储缺失）")
+            shutil.rmtree(store.parent, ignore_errors=True)   # 实体备份一并回收
+            f.unlink()
+            return
+        if rec["content"] is None:
+            if p.exists():
+                p.unlink()
+                out.append(f"已删除 {rec['path']}（撤销新建）")
+            else:
+                out.append(f"跳过 {rec['path']}（新建文件已不存在）")
         else:
-            out.append(f"跳过 {rec['path']}（新建文件已不存在）")
-    else:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(base64.b64decode(rec["content"]))
-        out.append(f"已还原 {rec['path']}（回到 {rec['time']} 之前的内容）")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(base64.b64decode(rec["content"]))
+            out.append(f"已还原 {rec['path']}（回到 {rec['time']} 之前的内容）")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        out.append(f"跳过 {f.name}（恢复失败：{e}）")
+        f.unlink(missing_ok=True)   # 半恢复状态重放有害：同样消化掉
+        return
     f.unlink()
 
 

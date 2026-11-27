@@ -29,6 +29,33 @@ def test_diff_review_rejects_when_user_says_no(tmp_path, monkeypatch):
     r = ts._diff_review(tmp_path / "x.py", "old", "new")
     assert "拒绝" in r[0]
 
+def test_read_file_not_blocked_during_edit_approval(tmp_path, monkeypatch):
+    """edit_file 的人工审批已移出 _file_lock：GUI 下审批等人点按钮可能几分钟，
+    同文件的并发 read_file 不能被锁卡住（修复前第 5+ 个只读调用会停到审批结束）。"""
+    import threading
+    ts = _ts(tmp_path, role="main")
+    (tmp_path / "x.py").write_text("a=1\n", encoding="utf-8")
+
+    def slow_approval(p, old_text, new_text):
+        # 模拟"审批等待中"：期间另一线程读同一文件，必须立即返回
+        box = {}
+
+        def reader():
+            box["out"] = ts.read_file("x.py")
+
+        th = threading.Thread(target=reader)
+        th.start()
+        th.join(timeout=5)
+        assert not th.is_alive(), "read_file 被审批锁卡死"
+        assert "a=1" in box["out"]
+        return "", new_text
+
+    monkeypatch.setattr(ts, "_diff_review", slow_approval)
+    r = ts.edit_file("x.py", "a=1", "a=2")
+    assert "已在" in r and "x.py" in r
+    assert (tmp_path / "x.py").read_text(encoding="utf-8") == "a=2\n"
+
+
 def test_undo_gui_wired():
     import app as A
     assert "showUndo" in A.HTML and "undoSnap" in A.HTML
@@ -142,3 +169,54 @@ def test_wildcard_delete_backs_up(tmp_path, config_module):
     snapshot.restore(tmp_path, 2)                       # 撤销 2 次删除
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x=1\n"
     assert (tmp_path / "b.py").read_text(encoding="utf-8") == "y=2\n"
+
+def test_undo_tampered_path_dot_never_deletes_root(tmp_path):
+    """篡改记录 path="."：修复前会 rmtree 掉整个项目根。必须跳过且 root 完好，
+    且后续合法记录照常恢复（单条坏记录不中断撤销链）。"""
+    import json as _json
+    (tmp_path / "keep.txt").write_text("v1", encoding="utf-8")
+    snapshot.save(tmp_path, "keep.txt", b"v1")          # 合法记录
+    d = snapshot._dir(tmp_path)
+    bad = d / "9999999999999999999-bad.json"
+    bad.write_text(_json.dumps({
+        "time": "t", "path": ".", "kind": "dir",
+        "store": "_dirs/x/y"}), encoding="utf-8")
+    (tmp_path / "keep.txt").write_text("v2", encoding="utf-8")   # undo 应写回 v1
+    out = snapshot.restore(tmp_path, 2)
+    assert any("跳过" in s for s in out)
+    assert tmp_path.exists() and (tmp_path / "snapshots").exists()   # root 没被删
+    assert (tmp_path / "keep.txt").read_text(encoding="utf-8") == "v1"
+    assert not bad.exists()                              # 坏记录被消化掉
+    assert any("已还原" in s for s in out)               # 链上的合法记录没被中断
+
+
+def test_undo_store_equal_dirs_rejected(tmp_path):
+    """篡改记录 store 指向 _dirs 本身：修复前 rmtree(store.parent) 会删光
+    snapshots/ 目录。必须按越界跳过。"""
+    import json as _json
+    d = snapshot._dir(tmp_path)
+    (d / "_dirs").mkdir()
+    bad = d / "9999999999999999999-bad.json"
+    bad.write_text(_json.dumps({
+        "time": "t", "path": "victim", "kind": "dir",
+        "store": "_dirs"}), encoding="utf-8")
+    out = snapshot.restore(tmp_path, 1)
+    assert any("越界" in s for s in out)
+    assert d.exists()                                    # snapshots/ 没被删光
+
+
+def test_undo_bad_body_does_not_break_chain(tmp_path):
+    """恢复主体异常（file 记录的 path 现在是目录 → IsADirectoryError）：
+    单条坏记录只跳过，不影响撤销链上的其它记录。"""
+    (tmp_path / "now_dir").mkdir()
+    (tmp_path / "ok.txt").write_text("v1", encoding="utf-8")
+    snapshot.save(tmp_path, "ok.txt", b"v1")
+    import json as _json
+    d = snapshot._dir(tmp_path)
+    bad = d / "9999999999999999998-bad.json"
+    bad.write_text(_json.dumps({
+        "time": "t", "path": "now_dir", "content": None}), encoding="utf-8")             # unlink 一个目录 → OSError
+    out = snapshot.restore(tmp_path, 2)
+    assert any("恢复失败" in s for s in out)
+    assert (tmp_path / "now_dir").is_dir()               # 目录没被误删
+    assert (tmp_path / "ok.txt").read_text(encoding="utf-8") == "v1"

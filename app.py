@@ -128,6 +128,10 @@ class AgentProcess:
             self._resume_file = None
         return flags
 
+    def _process_env(self):
+        """桌面继承环境；Web 入口可覆盖以避免把登录凭据传入引擎。"""
+        return dict(os.environ)
+
     def start(self):
         if self.proc and self.proc.poll() is None:
             return False
@@ -140,7 +144,7 @@ class AgentProcess:
                 self._resume_file = self.session_file
                 auto = True
         self._ever_started = True
-        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+        env = {**self._process_env(), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
                **self.env_extra}
         env_file = None
         if self.sandbox:
@@ -180,6 +184,8 @@ class AgentProcess:
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = 0            # SW_HIDE
             kwargs["startupinfo"] = si
+        else:
+            kwargs["start_new_session"] = True    # killpg 只能终止引擎，不能连带父 Web 服务
         self.proc = subprocess.Popen(argv, **kwargs)
         if env_file is not None:
             SB.cleanup_when_done(self.proc, env_file)   # 进程退出后再清理（避免读取竞态）
@@ -281,19 +287,43 @@ class AgentProcess:
         with self.lock:
             n_new = max(0, self.total - self.cursor)
             snapshot = list(self.lines)
+            # 必须与 buffer 长度取 min：n_new 是「累计」口径，环形覆盖后可能大于
+            # len(snapshot)，此时 len-n_new 变负数，Python 会静默按从尾部倒数的
+            # 切片语义返回错误的一小段（甚至空），丢行且无任何报错。
+            n_new = min(n_new, len(snapshot))
             out = snapshot[len(snapshot) - n_new:] if n_new else []
             self.cursor = self.total
             return out
+
+    def peek(self, after: int = 0):
+        """非消费读取 after（累计口径）之后的新行，返回 (行, 当前累计总数)。
+        多标签页各持游标独立读，互不瓜分输出——drain 的游标是全局唯一的，
+        先到的标签页会把行取走。环形覆盖后 after 处的旧行已丢：返回缓冲内
+        最早可给的内容，调用方据 after + len(out) < total 自行重建转写。"""
+        after = max(0, int(after))
+        with self.lock:
+            snapshot = list(self.lines)
+            n_new = min(max(0, self.total - after), len(snapshot))
+            out = snapshot[len(snapshot) - n_new:] if n_new else []
+            return out, self.total
 
     def running(self):
         return bool(self.proc and self.proc.poll() is None)
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
-            if _tools is not None:
-                _tools._kill_tree(self.proc.pid)
-            else:
-                self.proc.kill()
+            if sys.platform != "win32":
+                # EOF 让交互循环进入 finally，先清理引擎登记的后台任务。
+                try:
+                    self.proc.stdin.close()
+                    self.proc.wait(timeout=2)
+                except Exception:
+                    pass
+            if self.proc.poll() is None:
+                if _tools is not None:
+                    _tools._kill_tree(self.proc.pid)
+                else:
+                    self.proc.kill()
             try:
                 self.proc.wait(timeout=5)
             except Exception:
@@ -686,11 +716,21 @@ class Api:
         ok = ap.send(str(c), raw=True)
         return {"ok": ok, "msg": "" if ok else "引擎未运行"}
 
-    def poll(self):
+    def poll(self, cursor=None):
+        """cursor=None：消费式（桌面 GUI 单消费者，等价 drain 推进游标）。
+        cursor=客户端已见累计行数：非消费式（Web 多标签页各持游标独立读，
+        修复两标签页瓜分输出）。返回带 total 供客户端标定/检测环形缺口。"""
         ap = self.sessions.get(self.active) if self.active else None
         if ap is None:
-            return {"lines": [], "running": False, "awaiting": False, "busy": False}
-        return {"lines": ap.drain(),
+            return {"lines": [], "total": 0, "running": False,
+                    "awaiting": False, "busy": False}
+        if cursor is None:
+            lines = ap.drain()
+            with ap.lock:
+                total = ap.total
+        else:
+            lines, total = ap.peek(cursor)
+        return {"lines": lines, "total": total,
                 "running": ap.running(),
                 "awaiting": ap.awaiting,
                 "busy": bool(ap.busy and ap.running())}
@@ -2081,10 +2121,10 @@ async function send(){
   }
   pendingImages = []; renderImgs();
   t.value = '';
-  activityStart(wasBusy ? '已追加指令，等待当前步骤结束' : '启动中…', true);
+  activityStart(wasBusy ? '已送达当前任务' : '启动中…', true);
   if(wasBusy){
     const head = (text || '（图片）').split(String.fromCharCode(10))[0].slice(0, 60);
-    add(['[已加入当前任务] ' + head + '（当前步骤结束后处理）']);
+    add(['[已加入当前任务] ' + head + '（工具执行中会立即打断，否则稍后处理）']);
   }
   tick();
 }

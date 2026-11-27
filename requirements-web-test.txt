@@ -1,0 +1,4 @@
+# Web 回归与接口测试（桌面/核心测试依赖仍在 requirements.txt）
+-r requirements-web.txt
+pytest==9.1.1
+httpx==0.28.1

@@ -17,6 +17,7 @@ Toolset（工具集）按角色实例化，所有路径都被限制在该实例�
   - REFUSAL_MARKERS：所有拒绝/审批记录的输出特征，compact.py 据此永不压缩。
 """
 import ast
+import contextlib
 import difflib
 import fnmatch
 import html as _htmllib
@@ -28,6 +29,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from collections import deque
@@ -67,27 +69,38 @@ def _package_of(rel: str) -> str:
 def _resolve_imports(node, rel: str) -> list:
     """把一个顶层 Import/ImportFrom 节点解析为「绝对模块名」列表。
 
-    相对导入（from . / from ..）按文件所在包折算——否则 from . import x 会被
-    记成孤立的 "x"，反向 import 图连不上边。"""
+    相对导入（from . / from ..）按文件所在包折算。from X import y 同时记 X
+    （包/父模块）与 X.y（子模块候选）——否则改动 myapp/utils.py 无法被测试文件
+    里的 `from myapp import utils` 反向命中（此前只记 myapp，会漏掉 utils）。"""
     out = []
     if isinstance(node, ast.Import):
         out.extend(a.name for a in node.names)
         return out
     level = node.level
-    if level == 0:                       # 绝对导入：from a.b import c → "a.b"
+    if level == 0:                       # 绝对导入：from a.b import c
         if node.module:
             out.append(node.module)
+            for a in node.names:
+                if a.name != "*":
+                    out.append(f"{node.module}.{a.name}")
         return out
     parts = _package_of(rel).split(".") if _package_of(rel) else []
     up = level - 1                       # level 1=当前包，2=上一级包…
     base_parts = parts[:max(0, len(parts) - up)]
     base = ".".join(base_parts)
     if node.module:
-        out.append(f"{base}.{node.module}" if base else node.module)
+        full = f"{base}.{node.module}" if base else node.module
+        out.append(full)
+        for a in node.names:
+            if a.name != "*":
+                out.append(f"{full}.{a.name}")
     else:                                # from . import x：x 是当前包内的子模块
         for a in node.names:
             if a.name != "*":
-                out.append(f"{base}.{a.name}" if base else a.name)
+                n = f"{base}.{a.name}" if base else a.name
+                out.append(n)
+                if base:                 # 包本身也记（from . import x 触发 __init__）
+                    out.append(base)
     return out
 
 # 需要确认（main）/拦截（worker）的危险命令。
@@ -123,8 +136,71 @@ _GIT_GLOBAL_OPTS = re.compile(
     r"(?i)\bgit\s+(?:-c\s+\S+\s+|-C\s+\S+\s+|--no-pager\s+)+")
 
 # 独立出现的环境变量导出命令（dump 全部环境变量，可能带出密钥）。
-# 锚定行首：避免误伤 "python -m venv env" 这类以 env 结尾的正常命令
-_ENV_DUMP = re.compile(r"(?i)^\s*(set|env|printenv)\s*$")
+# 锚定行首：避免误伤 "python -m venv env" 这类以 env 结尾的正常命令；
+# 加 MULTILINE：多行命令（echo x\nset）里换行后的 set 也能命中，防绕过
+_ENV_DUMP = re.compile(r"(?i)^\s*(set|env|printenv)\s*$", re.MULTILINE)
+
+# 灾难性回溯（ReDoS）特征：连续量词（a++/a**）或「带量词的组/字符类后紧跟量词」
+# （如 (a+)+、([a-z]+)*）。re 无超时参数，search_history 用它对用户正则做启发式拦截
+_RE_DOS = re.compile(r"[+*{]\s*[+*]|\([^()]*[+*][^()]*\)\s*[+*{]|\[[^\]]*[+*][^\]]*\]\s*[+*{]")
+
+
+def _glob_seg_rx(seg: str) -> str:
+    """单个路径段（不含 /）的 glob → 正则：* ? 与 [...] 同 fnmatch，其余字面。"""
+    buf = []
+    i = 0
+    while i < len(seg):
+        c = seg[i]
+        if c == "*":                       # 段内 ** 等价 *（同 pathlib < 3.13）
+            buf.append("[^/]*")
+            while i + 1 < len(seg) and seg[i + 1] == "*":
+                i += 1
+        elif c == "?":
+            buf.append("[^/]")
+        elif c == "[":
+            j = seg.find("]", i + 1)
+            if j > i + 1:                  # 非空字符类原样搬运（! → 否定），同 fnmatch.translate
+                body = seg[i + 1:j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                elif body.startswith("^"):
+                    body = "\\" + body     # 字面 ^，防被当否定
+                buf.append("[" + body + "]")
+                i = j
+            else:                          # 未闭合/空类按字面
+                buf.append("\\[")
+        else:
+            buf.append(re.escape(c))
+        i += 1
+    return "".join(buf)
+
+
+def _glob_to_rx(pattern: str):
+    """glob 模式 → 从左侧锚定的编译正则；失败（如 [[ 未闭合吃掉后续段）返回 None。
+    Path.match 是从右侧锚定，不能用于相对路径匹配——这里与 pathlib.glob 语义对齐：
+    ** 独立成段时匹配零层或多层目录，段内 * ? 不跨 /。"""
+    segs = pattern.replace("\\", "/").split("/")
+    out, need_sep = [], False
+    for k, seg in enumerate(segs):
+        if need_sep:
+            out.append("/")
+        if seg == "**":
+            if k == len(segs) - 1:
+                out.append(".+")           # 尾段 **：其后任意深层
+                need_sep = False
+            else:
+                out.append("(?:[^/]+/)*")  # 中段：零层或多层，已含尾分隔符
+                need_sep = False
+                continue
+        else:
+            try:
+                out.append(_glob_seg_rx(seg))
+            except re.error:
+                return None
+            need_sep = True
+        if k == len(segs) - 1:
+            need_sep = False
+    return re.compile("".join(out))
 
 # shell 删除命令（del/rd/rm/Remove-Item）：目标先整树备份，实现"先备份后删除"
 _DELETE_RE = re.compile(
@@ -481,6 +557,8 @@ class Toolset:
         self._edit_snapshots = []    # 与 file_changes 对齐的快照名列表（回滚未验证编辑用）
         self._diag_state = {}        # rel_path -> 诊断文本（未解决诊断，收尾闸门兜底用）
         self._extra_ignores = self._load_gitignore()
+        self._venv_names = None      # 含 pyvenv.cfg 的目录（相对 posix 路径），懒加载缓存
+        self._walk_cache = None      # (monotonic 时间戳, [(Path, rel), ...])，见 _iter_files
 
     def _load_gitignore(self):
         """读取根目录 .gitignore（naive：不支持 ! 取反和 **，仅按模式匹配路径段）。"""
@@ -492,6 +570,22 @@ class Toolset:
                 if line and not line.startswith(("#", "!")):
                     pats.append(line.rstrip("/"))
         return pats
+
+    def _venv_dirnames(self):
+        """含 pyvenv.cfg 标记的目录集合（相对 posix 路径）。懒加载一次并缓存：
+        IGNORE_DIRS 只硬编码 venv/.venv 两个名字，而虚拟环境目录名任意
+        （学生常用 env/、uv 用 .venv/）——本仓 venv 恰好叫 env/ 时，几千个
+        site-packages 文件会混进 glob/grep 结果。rglob 全树找一次标记文件
+        （一次 os 级遍历，之后走缓存）。"""
+        if self._venv_names is None:
+            found = set()
+            try:
+                for cfg in self.root.rglob("pyvenv.cfg"):
+                    found.add(cfg.parent.relative_to(self.root).as_posix())
+            except OSError:
+                pass
+            self._venv_names = found
+        return self._venv_names
 
     # ---------- 内部辅助 ----------
 
@@ -514,7 +608,7 @@ class Toolset:
                 + text[-half:])
 
     def _searchable(self, p: Path) -> bool:
-        """glob/grep/repo_map 是否应扫描该路径（忽略目录 + .gitignore + 凭据文件）。
+        """glob/grep/repo_map 是否应扫描该路径（忽略目录 + .gitignore + venv + 凭据文件）。
         .env 在此排除：防 grep 把密钥原文搜进上下文（read_file 有更明确的拦截提示）。"""
         ignored = IGNORE_DIRS | ({"workspace"} if self.role == "main" else set())
         if set(p.parts) & ignored:
@@ -522,6 +616,9 @@ class Toolset:
         rel = p.relative_to(self.root).as_posix()
         if _ENV_FILE.search(rel):
             return False
+        for vdir in self._venv_dirnames():       # pyvenv.cfg 标记的虚拟环境（名字任意）
+            if rel.startswith(vdir + "/"):
+                return False
         for pat in self._extra_ignores:
             if (fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat + "/*")
                     or any(fnmatch.fnmatch(part, pat) for part in rel.split("/"))):
@@ -834,6 +931,7 @@ class Toolset:
     def _start_bg_task(self, cmd: str) -> str:
         """后台启动（不等待）：输出进环形缓冲由 task_output 查看；
         引擎退出时 close_services 统一终止，不留幽灵进程。"""
+        self._walk_cache = None      # 后台任务会陆续写盘，缓存只能靠 TTL 兜底——先清
         with self._bg_lock:
             self._bg_seq += 1
             tid = f"t{self._bg_seq}"
@@ -902,6 +1000,7 @@ class Toolset:
 
     def _note_change(self, p: Path, action: str = "edit"):
         """记录成功改动（相对路径），供 reward-hacking 可见性检查。"""
+        self._walk_cache = None      # 写盘后走树缓存立即失效（TTL 只是外部改动兜底）
         try:
             self.changed_paths.add(p.resolve().relative_to(self.root).as_posix())
         except ValueError:
@@ -999,27 +1098,30 @@ class Toolset:
     def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> str:
         """读取文本文件。offset 为起始行号（从 1 开始），limit 为最多返回的行数。"""
         p = self._safe_path(path)
-        guard = self._guard_paths(p, writing=False)
-        if guard:
-            return guard
-        guard = self._file_guard(p, for_edit=False)
-        if guard:
-            return guard
-        if p.stat().st_size > 50_000_000:
-            return f"文件过大（{p.stat().st_size // (1024 * 1024)}MB），拒绝读取；请用 grep 定位关键内容"
-        # 钳制非法输入（模型可能传 0/负数，负切片会给出错误结果而不是报错）
-        offset = max(1, int(offset or 1))
-        limit = max(1, int(limit or 2000))
-        text, _meta = self._read_text_meta(p)
-        self._seen[p] = p.stat().st_mtime_ns
-        self.read_keys.add(f"read:{p.as_posix()}:{offset}")   # 探索进度：新区域才算新
-        lines = text.splitlines()
-        selected = lines[offset - 1: offset - 1 + limit]
-        header = f"[{p} 共 {len(lines)} 行，显示第 {offset}~{offset + len(selected) - 1} 行"
-        if p.stat().st_size > 2_000_000:
-            header += "；文件较大，建议 grep 定位后 offset/limit 分段读"
-        header += "]\n"
-        return self._truncate(header + "\n".join(selected))
+        # 与 edit_file 同规则：同文件读写串行化——并行只读时，同轮 read+edit
+        # 同文件不会读到写了一半的内容（读拿锁，写等读完成）
+        with _file_lock(p):
+            guard = self._guard_paths(p, writing=False)
+            if guard:
+                return guard
+            guard = self._file_guard(p, for_edit=False)
+            if guard:
+                return guard
+            if p.stat().st_size > 50_000_000:
+                return f"文件过大（{p.stat().st_size // (1024 * 1024)}MB），拒绝读取；请用 grep 定位关键内容"
+            # 钳制非法输入（模型可能传 0/负数，负切片会给出错误结果而不是报错）
+            offset = max(1, int(offset or 1))
+            limit = max(1, int(limit or 2000))
+            text, _meta = self._read_text_meta(p)
+            self._seen[p] = p.stat().st_mtime_ns
+            self.read_keys.add(f"read:{p.as_posix()}:{offset}")   # 探索进度：新区域才算新
+            lines = text.splitlines()
+            selected = lines[offset - 1: offset - 1 + limit]
+            header = f"[{p} 共 {len(lines)} 行，显示第 {offset}~{offset + len(selected) - 1} 行"
+            if p.stat().st_size > 2_000_000:
+                header += "；文件较大，建议 grep 定位后 offset/limit 分段读"
+            header += "]\n"
+            return self._truncate(header + "\n".join(selected))
 
     def write_file(self, path: str, content: str) -> str:
         """创建或整体覆盖一个文件（覆盖前必须先 read_file；.py 先过语法校验）。"""
@@ -1086,6 +1188,25 @@ class Toolset:
         全部校验通过后单次写入——任一失败则整批不应用（全有或全无）。"""
         p = self._safe_path(path)
         self.write_attempts += 1
+        # 三段式：持锁准备 → 锁外人工审批 → 持锁提交。审批（GUI 下等人点按钮，
+        # 可能几分钟）在锁内会把同文件的并发 read_file 卡到审批结束；审批期间
+        # 的外部改动由 _edit_commit 的 mtime 复查兜底拒绝。
+        prepared = self._edit_prepare(p, old_string, new_string, edits)
+        if isinstance(prepared, str):
+            return prepared
+        text, meta, candidate, n_matches, new_news = prepared
+        if self.role == "main":
+            status, partial = self._diff_review(p, text, candidate)
+            if status:
+                return status
+            if partial is not None:
+                candidate = partial             # 逐块接受：只写入选中的 hunks
+                self._py_check(p, candidate)    # 部分接受后的内容同样要语法复检
+        return self._edit_commit(p, text, meta, candidate, n_matches, new_news)
+
+    def _edit_prepare(self, p: Path, old_string, new_string, edits):
+        """阶段一（持锁）：守卫 + 读原文 + 校验 + 算出 candidate。返回 str = 拒绝，
+        元组 = 就绪。校验失败照旧抛 ValueError（整批不应用）。"""
         with _file_lock(p):
             guard = self._guard_paths(p, writing=True)
             if guard:
@@ -1161,15 +1282,14 @@ class Toolset:
                 raise ValueError("没有任何实际变更（old_string 与 new_string 相同）")
 
             self._py_check(p, candidate)
-            if self.role == "main":
-                status, partial = self._diff_review(p, text, candidate)
-                if status:
-                    return status
-                if partial is not None:
-                    candidate = partial             # 逐块接受：只写入选中的 hunks
-                    self._py_check(p, candidate)    # 部分接受后的内容同样要语法复检
-            # 审批可能长时间阻塞（GUI 等人点按钮），期间外部改动会被静默覆盖；
-            # 写盘前最后复查一次 mtime，防竞态覆盖
+            return text, meta, candidate, len(matches), [n for _, n, _ in norm_edits]
+
+    def _edit_commit(self, p: Path, text: str, meta, candidate: str,
+                     n_matches: int, new_news) -> str:
+        """阶段二（持锁）：mtime 复查 + 单次原子写入 + 记账 + 诊断/验证回灌。"""
+        with _file_lock(p):
+            # 审批已在锁外进行（GUI 等人点按钮可能几分钟），期间外部改动会被
+            # 静默覆盖；写盘前复查一次 mtime，防竞态覆盖
             conflict = self._mtime_conflict(p)
             if conflict:
                 return conflict
@@ -1181,13 +1301,13 @@ class Toolset:
             self._note_change(p)
             self._log_edit(p, text, candidate)
             note = ""
-            hits = scan_secrets("\n".join(n for _, n, _ in norm_edits))
+            hits = scan_secrets("\n".join(new_news))
             if hits:
                 note = (f"\n⚠ 新增内容疑似包含敏感信息"
                         f"（{','.join(sorted(set(hits)))}），请确认是否必要")
             note += self._diagnose_after_edit(p)
             note += self._verify_on_edit(p)
-            return f"已在 {p} 替换 {len(matches)} 处（单次原子写入）{note}"
+            return f"已在 {p} 替换 {n_matches} 处（单次原子写入）{note}"
 
     @staticmethod
     def _delete_targets(cmd: str):
@@ -1400,6 +1520,7 @@ class Toolset:
                     pass
             journal.log_event(self.name, "cmd", root=self.root, cmd=cmd[:200],
                               exit_code=p.returncode, result="timeout")
+            self._walk_cache = None      # 命令可能已改树（git checkout/构建产物）
             return result
         except Exception:
             if job is not None:
@@ -1448,27 +1569,46 @@ class Toolset:
                 _win_kernel32().CloseHandle(job)   # 关闭 Job：残留后台子进程一并清理
             except Exception:
                 pass
+        self._walk_cache = None          # 命令可能已改树（含 _rollback_unverified 的恢复）
         return result
+
+    _WALK_TTL = 3.0    # 走树缓存有效期（秒）：同一轮内串行的 glob/grep/repo_map 复用
 
     def _iter_files(self, limit: int = 20000):
         """遍历根目录内可搜索的文件：(Path, 相对posix路径)。
-        os.walk + 目录剪枝（node_modules/.git 等不进入）——替代
-        root.glob("**/*") 先物化整棵树、连忽略目录也 stat 一遍的行为。"""
+        os.walk + 目录剪枝（node_modules/.git/venv 等不进入）——替代
+        root.glob("**/*") 先物化整棵树、连忽略目录也 stat 一遍的行为。
+        结果缓存 _WALK_TTL 秒：同一轮对话的 glob/grep/repo_map/find_symbol
+        每次都全量 os.walk（大仓库每次数百 ms，一轮几十次调用）。工具写入
+        （_note_change）与 run_command 结束时主动失效；TTL 兜底外部改动
+        （测试产物/编辑器保存/后台任务写盘）。"""
+        now = time.monotonic()
+        cached = self._walk_cache
+        if cached is not None and now - cached[0] < self._WALK_TTL:
+            yield from cached[1]
+            return
         ignored = IGNORE_DIRS | ({"workspace"} if self.role == "main" else set())
-        count = 0
+        fresh = []
         for dirpath, dirnames, filenames in os.walk(self.root):
+            # 含 pyvenv.cfg 的目录是虚拟环境（名字任意：env/venv/.venv……）。
+            # IGNORE_DIRS 只硬编码了 venv/.venv 两个名字：本仓 venv 恰好叫 env/
+            # 时，几千个 site-packages 文件会混进 glob/grep/repo_map 结果，
+            # 大一些的环境还能顶满 limit 把真正的项目文件挤出去
             dirnames[:] = sorted(
                 d for d in dirnames
                 if d not in ignored
+                and not (Path(dirpath) / d / "pyvenv.cfg").exists()
                 and not any(fnmatch.fnmatch(d, pat) for pat in self._extra_ignores))
             rel_dir = Path(dirpath).relative_to(self.root)
             for name in sorted(filenames):
                 p = Path(dirpath) / name
                 if self._searchable(p):
-                    count += 1
-                    if count > limit:
-                        return
-                    yield p, (rel_dir / name).as_posix()
+                    if len(fresh) >= limit:      # 与原语义一致：最多 limit 条
+                        return                   # 超限不缓存——部分结果会让下次少扫
+                    rel = (rel_dir / name).as_posix()
+                    fresh.append((p, rel))
+                    yield p, rel
+        self._walk_cache = (now, fresh)
 
     def _py_index(self):
         """Python 符号与导入索引（stdlib ast，零依赖），按 mtime 增量缓存。
@@ -1512,6 +1652,11 @@ class Toolset:
                 idx[rel] = rec
                 out[rel] = rec
                 scanned += 1
+            # 修剪已消失的文件（删除/改名）：引擎是长寿进程，不剪只会单调增长。
+            # out 就是本次调用返回的索引，缓存只保留 out 的键即可——超出
+            # _PY_INDEX_CAP 的文件本来也不在本轮索引里。
+            for gone in [k for k in idx if k not in out]:
+                del idx[gone]
             return out
 
     def repo_map(self) -> str:
@@ -1601,8 +1746,14 @@ class Toolset:
         bad = self._check_glob_scope(pattern)
         if bad:
             return bad
-        matches = sorted(p for p in self.root.glob(pattern)
-                         if p.is_file() and self._searchable(p))
+        # 走 _iter_files（os.walk 剪枝 node_modules/.git 等，不做全量物化），
+        # 用锚定正则保持 glob 语义（* 不跨 /，** 独立成段时跨零层或多层目录）；
+        # Path.match 是从右锚定（*.py 会命中任意深度的同名段），不能用于相对路径
+        rx = _glob_to_rx(pattern)
+        if rx is None:
+            return f"无效的 glob 模式: {pattern}"
+        matches = sorted(p for p, rel in self._iter_files()
+                         if rx.fullmatch(rel))
         if not matches:
             return "没有匹配的文件"
         rel = "\n".join(str(p.relative_to(self.root)) for p in matches[:200])
@@ -1631,6 +1782,7 @@ class Toolset:
             toolset=Toolset(self.root, "readonly", name=f"研究子代理[{self.name}]"),
             model=config.PLANNER_MODEL,
             name=f"研究子代理[{self.name}]")
+        sub._no_guidance = True   # 在主代理工具调用内嵌套运行：打断指令留给主代理消化
         try:
             result = sub.run(task, max_turns=max_turns)
         finally:
@@ -1662,32 +1814,51 @@ class Toolset:
     def _affected_tests(self) -> list:
         """改动模块 → 测试文件的映射。优先用反向 import 图（精度高、能过滤
         "改了没人 import 的死代码"）；命中为空时回退子串匹配（覆盖动态导入/
-        字符串模块名等 import 图看不见的场景）。映射为空返回 []（verify 退回全量）。"""
+        字符串模块名等 import 图看不见的场景）。映射为空返回 []（verify 退回全量）。
+
+        反向图**独立解析测试文件的 imports**（≤60 个），不复用 _py_index——
+        后者受 _PY_INDEX_CAP 限制只索引字母序前 N 个 py 文件，tests/ 目录字母序
+        靠后会被排除，导致大仓库静默漏跑受影响测试。"""
         changed = sorted(self.changed_paths)
         if not changed:
             return []
         out = []
-        # 1) 反向 import 图：改动模块 → 导入它的文件 → 其中的测试文件
+        # 1) 反向 import 图：改动模块 → 导入它的测试文件
         changed_mods = {_module_of(rel) for rel in changed if rel.endswith(".py")}
-        importers = {}
-        for rel, rec in self._py_index().items():
-            for m in rec["imports"]:
-                importers.setdefault(m, []).append(rel)
-        graph_hits = set()
-        for m in changed_mods:
-            for rel in importers.get(m, []):
-                if _TEST_FILE.search(rel):
+        if changed_mods:
+            importers = {}
+            tests = []
+            for p, rel in self._iter_files():
+                if p.suffix == ".py" and _TEST_FILE.search(rel):
+                    tests.append((p, rel))
+                    if len(tests) >= 60:
+                        break
+            for p, rel in tests:
+                try:
+                    if p.stat().st_size > self._SYM_FILE_CAP:
+                        continue
+                    tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"),
+                                     filename=rel)
+                except (SyntaxError, ValueError, OSError):
+                    continue
+                for node in tree.body:
+                    if isinstance(node, (ast.Import, ast.ImportFrom)):
+                        for m in _resolve_imports(node, rel):
+                            importers.setdefault(m, []).append(rel)
+            graph_hits = set()
+            for m in changed_mods:
+                for rel in importers.get(m, []):
                     graph_hits.add(rel)
-        # 改动本身就是测试文件 → 直接跑它（import 图里没人 import 测试）
-        for rel in changed:
-            if rel.endswith(".py") and _TEST_FILE.search(rel):
-                graph_hits.add(rel)
-        if graph_hits:
-            for rel in sorted(graph_hits):
-                out.append(self.root / rel)
-                if len(out) >= 20:
-                    break
-            return out
+            # 改动本身就是测试文件 → 直接跑它（import 图里没人 import 测试）
+            for rel in changed:
+                if rel.endswith(".py") and _TEST_FILE.search(rel):
+                    graph_hits.add(rel)
+            if graph_hits:
+                for rel in sorted(graph_hits):
+                    out.append(self.root / rel)
+                    if len(out) >= 20:
+                        break
+                return out
         # 2) 兜底：子串匹配（测试文件文本里出现改动模块名/路径）
         needles = set()
         for rel in changed:
@@ -1790,6 +1961,12 @@ class Toolset:
         rx = re.compile(query, re.IGNORECASE) if query else None
         if rx is None:
             raise ValueError("query 不能为空（支持正则）")
+        # ReDoS 防护：re 模块无超时参数，灾难性回溯（如 (a+)+、a++）会卡死引擎。
+        # 限长 + 拒绝嵌套量词两个明显特征，误伤率低（连续量词几乎必是笔误或恶意）
+        if len(query) > 200:
+            raise ValueError("query 过长（>200 字符），请缩小搜索范围")
+        if _RE_DOS.search(query):
+            raise ValueError("query 疑似含嵌套量词（ReDoS 风险），请简化后重试")
         base = self.root / config.SESSION_DIR
         if not base.is_dir():
             return "没有历史会话记录"
@@ -1905,6 +2082,8 @@ class Toolset:
                "--glob", glob]
         for d in sorted(IGNORE_DIRS):
             cmd += ["--glob", f"!**/{d}/**"]
+        for vdir in sorted(self._venv_dirnames()):  # rg 只认 .gitignore：临时目录/
+            cmd += ["--glob", f"!{vdir}/**"]        # 无 gitignore 的项目里 venv 也别扫
         cmd += ["-e", pattern, "."]
         try:
             kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
@@ -2204,10 +2383,24 @@ _OPTIONAL_PARAMS = {"offset", "limit", "timeout", "glob", "background", "stop",
                     "max_turns"}
 
 # 同文件写入串行化（对齐 pi.dev file-mutation-queue：同文件排队，不同文件并行）
+# 引用计数：最后一个持有者退出时删条目，避免长寿进程（Web 常驻引擎）按文件数无限增长
 _file_locks: dict = {}
 _file_locks_guard = threading.Lock()
 
 
+@contextlib.contextmanager
 def _file_lock(p: Path):
+    key = str(p).lower()
     with _file_locks_guard:
-        return _file_locks.setdefault(str(p).lower(), threading.Lock())
+        entry = _file_locks.get(key)
+        if entry is None:
+            entry = _file_locks[key] = [threading.Lock(), 0]
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _file_locks_guard:
+            entry[1] -= 1
+            if entry[1] <= 0 and _file_locks.get(key) is entry:
+                del _file_locks[key]

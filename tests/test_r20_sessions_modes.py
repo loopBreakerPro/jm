@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+from collections import deque
 import time
 from pathlib import Path
 
@@ -32,16 +33,40 @@ def test_two_sessions_coexist_independent(tmp_path):
         out1 += "\n".join(s1.drain())
         out2 += "\n".join(s2.drain())
         time.sleep(0.1)
-    assert "task-aaa" in out1 and "task-bbb" in out2   # 各自拿到各自的回答（哨兵 JSON 单行）
+    assert "GOT:task-aaa" in out1 and "GOT:task-bbb" in out2  # 各自拿到各自的回答（哨兵 JSON 单行）
     s1.stop()
     assert not s1.running() and s2.running()        # 停止一个不影响另一个
     s2.send("task-ccc")
     out2b = ""
     deadline = time.time() + 15
-    while time.time() < deadline and "task-ccc" not in out2b:
+    while time.time() < deadline and "GOT:task-ccc" not in out2b:
         out2b += "\n".join(s2.drain()); time.sleep(0.1)
-    assert "task-ccc" in out2b
+    assert "GOT:task-ccc" in out2b
     s2.stop()
+
+
+def test_peek_multi_consumer_cursor(tmp_path):
+    """peek 非消费读：两个标签页各持游标独立取行互不瓜分（drain 的全局游标
+    先到先得，第二个标签页只能看到一半输出）。环形覆盖后返回缓冲内最早
+    可给内容 + 真实总数，缺口由调用方据 after+len(out)<total 判定。"""
+    ap = AgentProcess("agent", tmp_path)
+    for i in range(5):
+        with ap.lock:
+            ap.lines.append(f"line-{i}")
+            ap.total += 1
+    out_a, total_a = ap.peek(0)
+    assert out_a == [f"line-{i}" for i in range(5)] and total_a == 5
+    assert ap.peek(0)[0] == out_a                # 非消费：重复读结果一致
+    out_b, total_b = ap.peek(3)                  # 第二个消费者从自己的游标读
+    assert out_b == ["line-3", "line-4"] and total_b == 5
+    with ap.lock:
+        ap.lines.append("line-5")
+        ap.total += 1
+    assert ap.peek(5) == (["line-5"], 6)         # 各自续读新行
+    assert ap.peek(99) == ([], 6)                # 游标超前 → 空
+    ap.lines = deque(ap.lines, maxlen=3)         # 模拟环形覆盖：只剩 3 行
+    out_gap, total_gap = ap.peek(0)
+    assert total_gap == 6 and len(out_gap) == 3  # 缓冲整体返回，不越界不空转
 
 
 def test_titles_from_first_task(tmp_path):
