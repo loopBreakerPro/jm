@@ -80,6 +80,27 @@ def test_security_headers_on_early_exits(site):
     assert "script-src 'self';" in csp and "unsafe-inline" not in csp
 
 
+def test_main_page_script_nonce(site):
+    """主页面 CSP 硬化：script-src 无 unsafe-inline，两个内联脚本块经每请求
+    nonce 放行（script 标签与 CSP 头中的 nonce 一致且每次请求轮换）。"""
+    c, s, _ = site
+    h = login(c, s)
+    r1 = c.get("/")
+    script_directive = next(d for d in r1.headers["content-security-policy"].split(";")
+                            if d.strip().startswith("script-src"))
+    assert "unsafe-inline" not in script_directive          # 脚本无内联放行
+    m = __import__("re").search(r"nonce-([A-Za-z0-9_-]+)",
+                                r1.headers["content-security-policy"])
+    assert m, "主页面 CSP 缺 nonce 指令"
+    nonce = m.group(1)
+    assert f'<script nonce="{nonce}">' in r1.text            # 两个内联块都带本请求 nonce
+    assert r1.text.count(f'nonce="{nonce}"') == 3            # 2 内联块 + bridge.js
+    r2 = c.get("/")
+    m2 = __import__("re").search(r"nonce-([A-Za-z0-9_-]+)",
+                                 r2.headers["content-security-policy"])
+    assert m2.group(1) != nonce                              # nonce 每请求轮换
+
+
 
 def test_bad_password(site):
     c, s, _ = site

@@ -8,6 +8,7 @@ WebSettings.from_env 只读进程环境，没有 .env.web 加载机制，会因�
 import asyncio
 import hmac
 import json
+import secrets
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,16 +24,21 @@ from web_workspaces import Workspaces
 STATIC = Path(__file__).with_name("web")
 COOKIE = "jm_web_session"
 
-# 主页面（复用桌面 HTML）含 31 个内联事件处理器与 JS 模板字符串动态生成的
-# 处理器（onclick="editProv(' + p.index + ')" 运行时才确定值）——nonce/哈希
-# 化必须把整个 75KB GUI 的内联处理器重构为事件委托，另行处理；当前所有动
-# 态渲染走 textContent，无现实注入链，'unsafe-inline' 是已记录的已知妥协。
+# 主页面：严格 script-src（无 unsafe-inline）+ 每请求 nonce。桌面 HTML 的两个
+# 内联 <script> 块在 web 渲染时由 index() 注入 nonce 后才可执行；onclick 属性
+# 已全部重构为 data-act 事件委托（app_html.py），动态渲染走 textContent/DOM API。
+# style-src 保留 unsafe-inline：页面用单个 <style> 块，无需拆分外部文件。
 CSP_MAIN = (
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "default-src 'self'; script-src 'self' 'nonce-$NONCE'; "
     "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
-# 登录页零内联脚本/处理器（外链 login.js）：未认证状态下最暴露的页面，可上严格 CSP。
+# 登录页零内联脚本（外链 login.js）：未认证状态下最暴露的页面，上严格 CSP。
+CSP_LOGIN = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'self'"
+)
 CSP_LOGIN = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
@@ -74,6 +80,11 @@ def create_app(settings=None, process_factory=None):
 
     @server.middleware("http")
     async def boundary(request, call_next):
+        # 每请求一个 nonce：主页面两个内联 <script> 块（桌面同款 HTML）在
+        # script-src 'self' 下必须带 nonce 才能执行；index() 按它改写标签。
+        nonce = secrets.token_urlsafe(16)
+        request.state.csp_nonce = nonce
+
         def finish(response, csp=CSP_MAIN):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -99,7 +110,9 @@ def create_app(settings=None, process_factory=None):
                     return finish(JSONResponse({"detail": "请求过大"}, status_code=413))
             request._body = bytes(body)
         response = await call_next(request)
-        return finish(response, CSP_LOGIN if request.url.path == "/login" else CSP_MAIN)
+        if request.url.path == "/login":
+            return finish(response, CSP_LOGIN)
+        return finish(response, CSP_MAIN.replace("$NONCE", nonce))
 
     def current(request, csrf=False):
         login = auth.get(request.cookies.get(COOKIE))
@@ -179,8 +192,12 @@ def create_app(settings=None, process_factory=None):
         html = HTML.replace(
             "[首次使用] 请添加模型提供商（API Key + BASE_URL）",
             "[服务器配置缺失] 请管理员在服务器配置模型接口与密钥")
+        # script-src 'self' 下内联块必须带本请求的 nonce 才能执行（CSP_MAIN）；
+        # 外链 bridge.js 同样注入——nonce 对外链脚本也生效。
+        nonce = getattr(request.state, "csp_nonce", "")
+        html = html.replace("<script>", f'<script nonce="{nonce}">')
         return HTMLResponse(html.replace(
-            "</body>", '<script src="/static/bridge.js"></script></body>', 1))
+            "</body>", f'<script src="/static/bridge.js" nonce="{nonce}"></script></body>', 1))
 
     @server.post("/api/{method}")
     async def api(method: str, request: Request):

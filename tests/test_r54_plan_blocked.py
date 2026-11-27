@@ -147,7 +147,8 @@ def test_plan_card_dismissible():
 def test_model_quick_switch_menu():
     """点模型名弹快速切换菜单（列出提供商 + 换当前厂商模型），不再强制进设置弹窗。"""
     import app as A
-    assert 'onclick="toggleModelMenu()"' in A.HTML
+    # CSP 硬化后内联 onclick 已改为 data-act 事件委托
+    assert 'data-act="toggleModelMenu"' in A.HTML and "onclick=" not in A.HTML
     assert 'id="modelMenu"' in A.HTML
     assert "pickActiveProviderModel" in A.HTML          # 拉取 /models 直接换模型
     assert "set_active_provider" in A.HTML              # 一键切换提供商
