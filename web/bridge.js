@@ -80,6 +80,19 @@
     }
     return data;
   };
+  // 会话/项目被切换后服务端会重放历史并重置基线：客户端游标必须同步作废，
+  // 否则新会话的输出会被 peek(旧游标) 静默吞掉（游标超前时 peek 返回空）。
+  // 注意不含 stop/restore_snapshot：它们不换会话槽位，重置反而会重放已渲染行。
+  for (const name of ['create_session', 'switch_session', 'load_session',
+                      'close_session', 'delete_session', 'delete_sessions',
+                      'reset_project', 'select_project']) {
+    const original = api[name];
+    if (original) api[name] = async (...args) => {
+      const result = await original(...args);
+      pollCursor = null;
+      return result;
+    };
+  }
   const header = document.querySelector('header');
   const logout = document.createElement('button'); logout.textContent = '退出登录';
   logout.onclick = async function () {

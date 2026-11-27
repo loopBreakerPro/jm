@@ -1267,6 +1267,15 @@ HTML = r"""<!DOCTYPE html>
   #input, .s-item .t, .prov .nm { user-select:text; -webkit-user-select:text; }
   #log .in { color:var(--acc); } #log .err { color:var(--warn); }
   #log .stream { color:var(--fg); }
+  /* 迷你 markdown 渲染（流式结束后生效）：全部 DOM API 构建，无 innerHTML */
+  #log .md-code { background:#f6f8fa; border:1px solid #e1e4e8; border-radius:6px;
+                  padding:8px 10px; margin:6px 0; font-family:ui-monospace,Consolas,monospace;
+                  font-size:12.5px; white-space:pre-wrap; word-break:break-all; overflow-x:auto; }
+  #log .md-code .mcl { color:#657185; font-size:11px; }
+  #log code.md-inline { background:#eef0f3; padding:1px 5px; border-radius:4px;
+                        font-family:ui-monospace,Consolas,monospace; font-size:.92em; }
+  #log .md-h { font-weight:600; margin:8px 0 2px; }
+  #log .md-li { margin-left:14px; }
   #log .t-call { color:#7c5cff; }
   #log .t-result { color:var(--dim); }
   #log .edit-line { color:var(--dim); font-size:12px; padding:1px 0; }
@@ -1289,6 +1298,7 @@ HTML = r"""<!DOCTYPE html>
                        white-space:pre-wrap; word-break:break-all;
                        max-height:320px; overflow-y:auto; }
   #log .stream::after { content:'▍'; color:var(--acc); animation:piblink 1s steps(1) infinite; }
+  #log .stream.stream-md::after { content:none; }   /* 已渲染成 markdown：光标退场 */
   @keyframes piblink { 50% { opacity:0; } }
   #bar { display:flex; flex-direction:column; align-items:stretch; gap:2px;
          margin:10px 14px 12px; position:relative;
@@ -1716,6 +1726,65 @@ function addEditLine(ev){
   }
   log.appendChild(d);
 }
+const MD_TICK = String.fromCharCode(96);      // 反引号（避免正则字面量中出现反引号）
+const MD_INLINE_RE = new RegExp(
+    '(' + MD_TICK + '[^' + MD_TICK + '\n]+' + MD_TICK + '|\\*\\*[^*\\n]+\\*\\*)', 'g');
+function mdInline(parent, text){
+  // 行内标记：`code` 与 **bold**；逐段 DOM 构建，零 innerHTML（不扩注入面）
+  const parts = String(text).split(MD_INLINE_RE);
+  for(const p of parts){
+    if(!p) continue;
+    if(p.length > 2 && p[0] === MD_TICK && p[p.length-1] === MD_TICK){
+      const c = document.createElement('code'); c.className = 'md-inline';
+      c.textContent = p.slice(1, -1); parent.appendChild(c);
+    } else if(p.length > 4 && p.slice(0,2) === '**' && p.slice(-2) === '**'){
+      const b = document.createElement('b'); b.textContent = p.slice(2, -2);
+      parent.appendChild(b);
+    } else {
+      parent.appendChild(document.createTextNode(p));
+    }
+  }
+}
+function renderMarkdownInto(el, text){
+  // 迷你 markdown：围栏代码块/行内码/加粗/标题/列表。流式过程中保持原始
+  // 打字机文本，本轮流结束（首个非增量行）时把累积文本重建为结构化 DOM。
+  // 解析或构建出任何异常 → 退化为原始纯文本（不丢内容）。
+  try {
+    el.textContent = '';
+    const lines = String(text).split('\n');
+    let code = null, mcl = null;
+    for(const raw of lines){
+      const l = raw.replace(/\s+$/, '');
+      if(l.trim().slice(0,3) === '```'){
+        if(code){ el.appendChild(code); code = null; mcl = null; }
+        else {
+          code = document.createElement('pre'); code.className = 'md-code';
+          mcl = document.createElement('span'); mcl.className = 'mcl';
+          mcl.textContent = l.trim().slice(3) || '代码';
+          code.appendChild(mcl);
+          code.appendChild(document.createTextNode('\n'));
+        }
+        continue;
+      }
+      if(code){ code.appendChild(document.createTextNode(raw + '\n')); continue; }
+      if(!l.trim()){ el.appendChild(document.createElement('br')); continue; }
+      const h = l.match(/^(#{1,4})\s+(.*)$/);
+      if(h){
+        const d = document.createElement('div'); d.className = 'md-h';
+        d.style.fontSize = (17 - h[1].length) + 'px';
+        mdInline(d, h[2]); el.appendChild(d); continue;
+      }
+      const li = l.match(/^\s*([-*•]|\d+\.)\s+(.*)$/);
+      if(li){
+        const d = document.createElement('div'); d.className = 'md-li';
+        d.textContent = '• '; mdInline(d, li[2]); el.appendChild(d); continue;
+      }
+      const d = document.createElement('div');
+      mdInline(d, l); el.appendChild(d);
+    }
+    if(code) el.appendChild(code);        // 未闭合代码块原样收尾，不吞内容
+  } catch(e) { el.textContent = text; }
+}
 function handleLine(l){
   // 引擎提示符（"任务> "）在管道模式无回显换行，协议行可能挂在它后面 → 先剥离
   l = l.replace(/^\s*任务>\s?/, '');
@@ -1734,7 +1803,11 @@ function handleLine(l){
     streamEl.textContent += chunk;
     return;
   }
-  if(streamEl){ streamEl = null; }               // 非增量行 = 本轮流式结束
+  if(streamEl){
+    renderMarkdownInto(streamEl, streamEl.textContent);
+    streamEl.classList.add('stream-md');      // 渲染完成后撤掉打字机光标
+    streamEl = null;
+  }          // 非增量行 = 本轮流式结束 → 累积文本渲染成 markdown
   if(l.indexOf('@@PI-PLAN@@') >= 0){ refreshPlan(); return; }
   if(l.indexOf('@@PI-STATUS@@') >= 0){
     let st = null;
